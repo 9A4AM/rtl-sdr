@@ -610,6 +610,75 @@ int rtlsdr_set_fir(rtlsdr_dev_t *dev)
 	return 0;
 }
 
+static int rtlsdr_kernel_init_write(rtlsdr_dev_t *dev, uint8_t page,
+				    uint16_t reg, uint8_t value)
+{
+	return rtlsdr_demod_write_reg(dev, page, reg, value, 1);
+}
+
+int rtlsdr_apply_kernel_sdr_init(rtlsdr_dev_t *dev)
+{
+	int r = 0;
+
+	if (!dev)
+		return -1;
+
+	/*
+	 * Register sequence from Linux drivers/media/dvb-frontends/
+	 * rtl2832_sdr.c (R820T/R828D SDR init). IF frequency (page1
+	 * 0x19..0x1b) and resampler ratio (page1 0x9f..0xa2) are left
+	 * to rtlsdr_set_center_freq() / rtlsdr_set_sample_rate().
+	 */
+	r |= rtlsdr_kernel_init_write(dev, 1, 0xb1, 0x1a);
+	r |= rtlsdr_kernel_init_write(dev, 0, 0x08, 0x8d);
+	r |= rtlsdr_kernel_init_write(dev, 0, 0x06, 0x80);
+	r |= rtlsdr_set_fir(dev);
+	r |= rtlsdr_kernel_init_write(dev, 0, 0x17, 0x11);
+	r |= rtlsdr_kernel_init_write(dev, 0, 0x18, 0x10);
+	r |= rtlsdr_kernel_init_write(dev, 0, 0x19, 0x05);
+	r |= rtlsdr_kernel_init_write(dev, 0, 0x1a, 0x1b);
+	r |= rtlsdr_kernel_init_write(dev, 0, 0x1b, 0x16);
+	r |= rtlsdr_kernel_init_write(dev, 0, 0x1c, 0x0d);
+	r |= rtlsdr_kernel_init_write(dev, 0, 0x1d, 0x06);
+	r |= rtlsdr_kernel_init_write(dev, 0, 0x1e, 0x01);
+	r |= rtlsdr_kernel_init_write(dev, 0, 0x1f, 0xff);
+	r |= rtlsdr_kernel_init_write(dev, 1, 0x92, 0x00);
+	r |= rtlsdr_kernel_init_write(dev, 1, 0x93, 0xf0);
+	r |= rtlsdr_kernel_init_write(dev, 1, 0x94, 0x0f);
+	r |= rtlsdr_kernel_init_write(dev, 0, 0x61, 0x60);
+
+	if (dev->tuner_type == RTLSDR_TUNER_R820T ||
+	    dev->tuner_type == RTLSDR_TUNER_R828D) {
+		r |= rtlsdr_kernel_init_write(dev, 1, 0x12, 0x5a);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0x02, 0x40);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0x15, 0x01);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0x03, 0x80);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0xc7, 0x24);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0x04, 0xcc);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0x05, 0xbe);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0xc8, 0x14);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0x06, 0x35);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0xc9, 0x21);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0xca, 0x21);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0xcb, 0x00);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0x07, 0x40);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0xcd, 0x10);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0xce, 0x10);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0x08, 0x80);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0x09, 0x7f);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0x0a, 0x80);
+		r |= rtlsdr_kernel_init_write(dev, 1, 0x0b, 0x7f);
+		r |= rtlsdr_kernel_init_write(dev, 0, 0x0e, 0xfc);
+		r |= rtlsdr_kernel_init_write(dev, 0, 0x11, 0xf4);
+	}
+
+	/* Software reset: set then clear page 1 register 0x01 bit 2. */
+	r |= rtlsdr_demod_write_reg(dev, 1, 0x01, 0x14, 1);
+	r |= rtlsdr_demod_write_reg(dev, 1, 0x01, 0x10, 1);
+
+	return r;
+}
+
 void rtlsdr_init_baseband(rtlsdr_dev_t *dev)
 {
 	unsigned int i;

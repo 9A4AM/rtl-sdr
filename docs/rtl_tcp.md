@@ -89,6 +89,7 @@ Open `http://<server-ip>:8090/` for the web page, or point an SDR client at
 | `-A` | Enable RTL2832 digital AGC | off |
 | `-T` | Enable bias-T on GPIO pin 0 (supported dongles) | off |
 | `-D` | Enable direct sampling input 2/Q at startup | off |
+| `-K` | Apply Linux kernel `rtl2832_sdr.c` SDR init sequence at startup | off |
 | `-c <clients>` | Maximum concurrent IQ clients (1–8) | `8` |
 | `-w <port>` | TCP HTTP JSON/web control port; `0` disables | `8090` |
 | `-S <path>` | Unix-domain control socket serving the same HTTP/JSON/health API | disabled |
@@ -96,7 +97,9 @@ Open `http://<server-ip>:8090/` for the web page, or point an SDR client at
 
 `-f`, `-u`, and `-s` accept `k`/`M`/`G` suffixes (`7.1M`, `125M`, `2.048M`).
 `-D` enables direct sampling mode 2 (Q input); the config file can also select
-mode `0`, `1`, or `2`.
+mode `0`, `1`, or `2`. `-K` applies the Linux kernel `rtl2832_sdr.c` init
+sequence after normal setup and restores the requested direct sampling, center
+frequency, digital AGC, and bias-T settings.
 
 ## Configuration file
 

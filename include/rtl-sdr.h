@@ -429,6 +429,14 @@ RTLSDR_API int rtlsdr_set_bias_tee(rtlsdr_dev_t *dev, int on);
  */
 RTLSDR_API int rtlsdr_set_bias_tee_gpio(rtlsdr_dev_t *dev, int gpio, int on);
 
+/*!
+ * Apply the richer Linux kernel rtl2832_sdr.c SDR register initialization
+ * sequence for R820T/R828D. IF frequency and resampler ratio are left to
+ * rtlsdr_set_center_freq()/rtlsdr_set_sample_rate().
+ * \return 0 on success
+ */
+RTLSDR_API int rtlsdr_apply_kernel_sdr_init(rtlsdr_dev_t *dev);
+
 
 #ifdef __cplusplus
 }

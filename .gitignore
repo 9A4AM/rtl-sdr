@@ -47,3 +47,5 @@ build/
 build-novkfft/
 build-vkfft/
 build-*/
+
+.docs/

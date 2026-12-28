@@ -1525,6 +1525,7 @@ void usage(void)
 	printf("\t[-A enable RTL2832 digital AGC (default: off)]\n");
 	printf("\t[-T enable bias-T on GPIO PIN 0 (works for rtl-sdr.com v3 dongles)]\n");
 	printf("\t[-D enable direct sampling (default: off)]\n");
+	printf("\t[-K apply Linux kernel rtl2832_sdr.c SDR init sequence (default: off)]\n");
 	printf("\t[-c max clients (default: %d)]\n", DEFAULT_MAX_CLIENTS);
 	printf("\t[-w HTTP control port (default: %s, 0 disables)]\n",
 	       DEFAULT_HTTP_PORT_STR);
@@ -1569,6 +1570,7 @@ int main(int argc, char **argv)
 	int ppm_error = 0;
 	int enable_digital_agc = 0;
 	int direct_sampling = 0;
+	int kernel_init = 0;
 	struct timeval tv = {1, 0};
 	SOCKET listensocket = 0;
 	SOCKET ro_listensocket = SOCKET_INVALID;
@@ -1607,7 +1609,7 @@ int main(int argc, char **argv)
 			exit(1);
 	}
 
-	while ((opt = getopt(argc, argv, "a:p:r:f:u:g:s:b:L:n:d:P:TADc:w:S:C:")) != -1) {
+	while ((opt = getopt(argc, argv, "a:p:r:f:u:g:s:b:L:n:d:P:TADKc:w:S:C:")) != -1) {
 		switch (opt) {
 		case 'd':
 			dev_index = verbose_device_search(optarg);
@@ -1673,6 +1675,9 @@ int main(int argc, char **argv)
 			break;
 		case 'D':
 			direct_sampling = 2;
+			break;
+		case 'K':
+			kernel_init = 1;
 			break;
 		case 'C':
 			/* Config file was loaded before CLI option parsing */
@@ -1803,6 +1808,31 @@ int main(int argc, char **argv)
 	bias_tee_state = enable_biastee ? 1 : 0;
 	if (enable_biastee)
 		fprintf(stderr, "activated bias-T on GPIO PIN 0\n");
+
+	if (kernel_init) {
+		fprintf(stderr, "Applying Linux kernel rtl2832_sdr SDR init sequence.\n");
+		r = rtlsdr_apply_kernel_sdr_init(dev);
+		if (r < 0)
+			fprintf(stderr,
+				"WARNING: Failed to apply kernel SDR init sequence.\n");
+		if (direct_sampling) {
+			r = rtlsdr_set_direct_sampling(dev, direct_sampling);
+			if (r < 0)
+				fprintf(stderr,
+					"WARNING: Failed to restore direct sampling after kernel init.\n");
+		}
+		r = rtlsdr_set_center_freq(dev, tune_frequency);
+		if (r < 0)
+			fprintf(stderr,
+				"WARNING: Failed to retune after kernel init.\n");
+		if (enable_digital_agc) {
+			r = rtlsdr_set_agc_mode(dev, 1);
+			if (r < 0)
+				fprintf(stderr,
+					"WARNING: Failed to re-enable RTL2832 digital AGC after kernel init.\n");
+		}
+		rtlsdr_set_bias_tee(dev, enable_biastee);
+	}
 
 	/* Reset endpoint before we start reading from it (mandatory) */
 	r = rtlsdr_reset_buffer(dev);

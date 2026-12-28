@@ -129,6 +129,7 @@ configuration-file reference, examples, and Docker guidance.
 | `-A` | Enable the RTL2832 demodulator digital AGC | off |
 | `-T` | Enable bias-T on GPIO pin 0 (supported dongles) | off |
 | `-D` | Enable direct sampling at startup (input 2 / Q branch) | off |
+| `-K` | Apply Linux kernel `rtl2832_sdr.c` SDR init sequence at startup | off |
 | `-b <n>` | Number of USB transfer buffers | `15` (library default) |
 | `-L <bytes>` | USB transfer buffer length; multiple of 512, max 262144 | `65536` |
 | `-n <slots>` | Ring buffer slots; rounded up to a power of two | `512` |
