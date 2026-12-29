@@ -38,4 +38,9 @@ int rtlsdr_dsp_process(struct rtlsdr_dsp *dsp,
 
 void rtlsdr_dsp_reset(struct rtlsdr_dsp *dsp);
 
+/* Fixed FIR group delay in capture-input samples. Decimation stages are
+ * scaled back to the original input rate; the capture-centre notch IIR has
+ * a short frequency-dependent response and is not included. */
+uint64_t rtlsdr_dsp_delay_samples(const struct rtlsdr_dsp *dsp);
+
 #endif

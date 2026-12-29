@@ -17,8 +17,11 @@ bin_PROGRAMS         = rtl_sdr rtl_tcp rtl_test rtl_fm rtl_eeprom rtl_adsb rtl_p
 rtl_sdr_SOURCES      = rtl_sdr.c convenience/convenience.c
 rtl_sdr_LDADD        = librtlsdr.la
 
-rtl_tcp_SOURCES      = rtl_tcp.c convenience/convenience.c
-rtl_tcp_LDADD        = librtlsdr.la
+rtl_tcp_SOURCES      = rtl_tcp.c rtl_tcp_http.c rtl_tcp_unix.c \
+                       rtl_tcp_digital_proto.c rtl_tcp_digital_dsp.c \
+                       rtl_tcp_digital_server.c rtl_dsp.c \
+                       convenience/convenience.c
+rtl_tcp_LDADD        = librtlsdr.la $(LIBM)
 
 rtl_test_SOURCES      = rtl_test.c convenience/convenience.c
 rtl_test_LDADD        = librtlsdr.la $(LIBM)

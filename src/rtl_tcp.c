@@ -33,11 +33,14 @@
 
 #ifndef _WIN32
 #include <unistd.h>
+#include <getopt.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -56,6 +59,10 @@
 #include "rtl-sdr.h"
 #include "convenience/convenience.h"
 #include "rtl_tcp_http.h"
+#include "rtl_tcp_unix.h"
+#include "rtl_tcp_digital_proto.h"
+#include "rtl_tcp_digital_dsp.h"
+#include "rtl_tcp_digital_server.h"
 
 #ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
@@ -84,9 +91,9 @@ typedef int socklen_t;
 #define DEFAULT_MAX_NUM_BUFFERS 500
 #define DEFAULT_MAX_CLIENTS     8
 
-/* Ring buffer: runtime power-of-2 slot count for fast modulo via bitmask */
+/* Ring buffer: runtime power-of-2 slot count and right-sized slot stride. */
 #define DEFAULT_RING_SLOT_COUNT 512u
-#define RING_SLOT_SIZE          (256 * 1024)  /* 256 KB per slot */
+#define RING_SLOT_SIZE          (256 * 1024)  /* max 256 KiB per slot */
 #define MAX_RING_SLOT_COUNT     65536u
 #define DEFAULT_XFER_BUF_LEN    65536u
 #define SEND_BATCH_MAX_IOV      32
@@ -97,37 +104,58 @@ typedef int socklen_t;
  * ====================================================================== */
 
 struct ring_slot {
-	uint32_t len;   /* actual bytes written (0..RING_SLOT_SIZE) */
+	uint32_t len;          /* actual bytes written (0..slot_size) */
+	uint64_t start_sample; /* capture-sample index of the first complex sample */
+	uint64_t epoch;        /* 0 = retune settle slot, otherwise capture epoch */
+	uint32_t gap_count;    /* producer gap counter at publication */
 };
 
 struct ring_buffer {
-	unsigned char  *data;          /* contiguous slot_count * RING_SLOT_SIZE bytes */
+	unsigned char  *data;          /* contiguous slot_count * slot_size bytes */
 	struct ring_slot *slots;       /* per-slot metadata */
+	size_t          slot_size;     /* configured transfer buffer stride */
 	unsigned int    slot_count;    /* power of 2 */
 	unsigned int    slot_mask;     /* slot_count - 1 */
 	atomic_uint     write_pos;     /* next slot to write (producer) */
+	uint64_t        capture_samples_total;
+	uint64_t        epoch;
+	uint32_t        settle_skip;
+	uint32_t        gap_count;
+	pthread_mutex_t lock;          /* protects slot copies/metadata, never held across DSP/I/O */
 	/* Per-client read positions are tracked in the client struct */
 };
 
 static struct ring_buffer ring;
 
-static int ring_init(struct ring_buffer *rb, unsigned int requested_slots)
+static int ring_init(struct ring_buffer *rb, unsigned int requested_slots,
+		     size_t slot_size)
 {
 	unsigned int slots = requested_slots ? requested_slots : DEFAULT_RING_SLOT_COUNT;
 	unsigned int power = 1;
 
+	if (slot_size == 0 || slot_size > RING_SLOT_SIZE ||
+	    (slot_size & 1) || (slot_size % 512) != 0)
+		return -1;
 	if (slots > MAX_RING_SLOT_COUNT)
 		slots = MAX_RING_SLOT_COUNT;
 	while (power < slots)
 		power <<= 1;
 
+	memset(rb, 0, sizeof(*rb));
 	rb->slot_count = power;
 	rb->slot_mask = power - 1;
-	rb->data = (unsigned char *)malloc((size_t)rb->slot_count * RING_SLOT_SIZE);
-	if (!rb->data)
+	rb->slot_size = slot_size;
+	rb->epoch = 1;
+	if (pthread_mutex_init(&rb->lock, NULL) != 0)
 		return -1;
+	rb->data = (unsigned char *)malloc((size_t)rb->slot_count * rb->slot_size);
+	if (!rb->data) {
+		pthread_mutex_destroy(&rb->lock);
+		return -1;
+	}
 	rb->slots = (struct ring_slot *)calloc(rb->slot_count, sizeof(struct ring_slot));
 	if (!rb->slots) {
+		pthread_mutex_destroy(&rb->lock);
 		free(rb->data);
 		rb->data = NULL;
 		return -1;
@@ -138,25 +166,55 @@ static int ring_init(struct ring_buffer *rb, unsigned int requested_slots)
 
 static void ring_destroy(struct ring_buffer *rb)
 {
+	pthread_mutex_destroy(&rb->lock);
 	free(rb->data);
 	free(rb->slots);
 	rb->data = NULL;
 	rb->slots = NULL;
+	rb->slot_size = 0;
 	atomic_store(&rb->write_pos, 0);
 }
 
-/* Returns pointer to slot data for writing. Caller fills data, then calls ring_publish. */
+/* Returns pointer to slot data for writing. Caller holds rb->lock, fills data,
+ * then calls ring_publish_locked. */
 static unsigned char *ring_write_ptr(struct ring_buffer *rb)
 {
 	unsigned int wp = atomic_load_explicit(&rb->write_pos, memory_order_relaxed);
-	return rb->data + (size_t)(wp & rb->slot_mask) * RING_SLOT_SIZE;
+	return rb->data + (size_t)(wp & rb->slot_mask) * rb->slot_size;
 }
 
-static void ring_publish(struct ring_buffer *rb, uint32_t len)
+static void ring_publish_locked(struct ring_buffer *rb, uint32_t len)
 {
 	unsigned int wp = atomic_load_explicit(&rb->write_pos, memory_order_relaxed);
-	rb->slots[wp & rb->slot_mask].len = len;
+	struct ring_slot *slot = &rb->slots[wp & rb->slot_mask];
+
+	slot->len = len;
+	slot->start_sample = rb->capture_samples_total;
+	slot->gap_count = rb->gap_count;
+	if (rb->settle_skip) {
+		slot->epoch = 0;
+		rb->settle_skip--;
+	} else {
+		slot->epoch = rb->epoch;
+	}
+	rb->capture_samples_total += (uint64_t)(len / 2);
 	atomic_store_explicit(&rb->write_pos, wp + 1, memory_order_release);
+}
+
+static void ring_mark_gap_locked(struct ring_buffer *rb)
+{
+	rb->gap_count++;
+}
+
+static void ring_advance_epoch(void)
+{
+	if (!ring.data)
+		return;
+	pthread_mutex_lock(&ring.lock);
+	ring.epoch++;
+	/* Drop two settle callbacks from digital views after a retune. */
+	ring.settle_skip = 2;
+	pthread_mutex_unlock(&ring.lock);
 }
 
 /* ======================================================================
@@ -177,6 +235,7 @@ struct client_state {
 	int           state;          /* enum client_slot_state, guarded by clients_mutex */
 	int           read_only;      /* 1 = stream-only port, ignore commands */
 	int           overflows;      /* dropped buffers counter */
+	unsigned char *send_buf;      /* private slot copy (never borrow ring data) */
 	pthread_t     send_thread;
 	pthread_t     cmd_thread;
 };
@@ -204,6 +263,13 @@ static uint32_t upconverter_hz = 0;
 static int device_index_state = -1;
 static char device_serial_state[256] = "";
 static char listen_address_state[128] = "127.0.0.1";
+static char unix_iq_socket_state[108] = "";
+static int digital_port_state = 0;
+static char digital_socket_state[108] = "";
+static int kernel_init_state = 0;
+static SOCKET unix_iq_listensocket = SOCKET_INVALID;
+static int unix_iq_enabled = 0;
+static struct rtl_tcp_digital_server *digital_server = NULL;
 static atomic_int ready_state = 0;
 
 static pthread_cond_t data_cond;
@@ -317,20 +383,40 @@ static int send_all(SOCKET sock, const void *buf, int len)
  * USB async callback -> ring buffer (zero-malloc hot path)
  * ====================================================================== */
 
+static void capture_epoch_advance(void)
+{
+	ring_advance_epoch();
+}
+
 static void rtlsdr_callback(unsigned char *buf, uint32_t len, void *ctx)
 {
 	(void)ctx;
 	unsigned char *dest;
-	uint32_t to_copy;
 
 	if (do_exit || len == 0)
 		return;
 
-	/* Write directly into ring buffer slot — no malloc, no linked list */
+	if ((len & 1) || len > ring.slot_size) {
+		pthread_mutex_lock(&ring.lock);
+		ring_mark_gap_locked(&ring);
+		pthread_mutex_unlock(&ring.lock);
+		fprintf(stderr,
+			"USB callback dropped: %s %u bytes (slot stride %zu)\n",
+			(len & 1) ? "odd length" : "oversized", len,
+			ring.slot_size);
+		pthread_mutex_lock(&data_mutex);
+		pthread_cond_broadcast(&data_cond);
+		pthread_mutex_unlock(&data_mutex);
+		return;
+	}
+
+	/* Copy into a private ring slot; never expose it to readers until
+	 * publication. The lock protects slot copy/metadata only. */
+	pthread_mutex_lock(&ring.lock);
 	dest = ring_write_ptr(&ring);
-	to_copy = (len <= RING_SLOT_SIZE) ? len : RING_SLOT_SIZE;
-	memcpy(dest, buf, to_copy);
-	ring_publish(&ring, to_copy);
+	memcpy(dest, buf, len);
+	ring_publish_locked(&ring, len);
+	pthread_mutex_unlock(&ring.lock);
 
 	/* Wake all client send threads */
 	pthread_mutex_lock(&data_mutex);
@@ -342,7 +428,6 @@ static void rtlsdr_callback(unsigned char *buf, uint32_t len, void *ctx)
  * Per-client send path
  * ====================================================================== */
 
-#ifndef _WIN32
 static int wait_socket_writable(SOCKET sock, struct client_state *cl)
 {
 	fd_set writefds;
@@ -354,48 +439,40 @@ static int wait_socket_writable(SOCKET sock, struct client_state *cl)
 		FD_SET(sock, &writefds);
 		tv.tv_sec = 1;
 		tv.tv_usec = 0;
-		r = select(sock + 1, NULL, &writefds, NULL, &tv);
+		r = select((int)sock + 1, NULL, &writefds, NULL, &tv);
 		if (r > 0)
 			return 0;
+#ifdef _WIN32
+		if (r < 0 && WSAGetLastError() != WSAEINTR)
+			return -1;
+#else
 		if (r < 0 && errno != EINTR)
 			return -1;
+#endif
 	}
 	return -1;
 }
-#endif
 
-/* Send all currently available ring slots, batching contiguous vectors. */
+/* Copy each available ring slot under the ring lock into the client's private
+ * buffer, then send only from that private buffer. DSP/socket I/O never runs
+ * under the ring lock and readers never receive a borrowed ring pointer. */
 static int send_ring_slots(struct client_state *cl)
 {
-	unsigned int wp;
-	unsigned int rp;
-	unsigned int behind;
-	unsigned int skipped;
-	uint32_t off;
-#ifndef _WIN32
-	struct iovec iov[SEND_BATCH_MAX_IOV];
-	struct msghdr msg;
-	unsigned int crp;
-	unsigned int idx;
-	uint32_t coff;
-	uint32_t slot_len;
-	uint32_t avail;
-	int iovcnt;
-	ssize_t sent;
-	size_t rem;
-#else
-	unsigned int idx;
-	uint32_t slot_len;
-	unsigned char *slot_data;
-#endif
-
 	while (!do_exit && atomic_load(&cl->active)) {
+		unsigned int wp, rp, behind, skipped;
+		uint32_t off, slot_len;
+		unsigned int idx;
+		unsigned int send_rp;
+		uint32_t send_len;
+		unsigned int skip_log = 0;
+
+		if (!cl->send_buf)
+			return -1;
+		pthread_mutex_lock(&ring.lock);
 		wp = atomic_load_explicit(&ring.write_pos, memory_order_acquire);
 		rp = cl->read_pos;
 		off = cl->read_off;
 		behind = wp - rp;
-
-		/* Check if we're too far behind (ring wrapped) */
 		if (behind >= ring.slot_count) {
 			skipped = behind - ring.slot_count / 4;
 			cl->overflows += (int)skipped;
@@ -403,90 +480,85 @@ static int send_ring_slots(struct client_state *cl)
 			off = 0;
 			cl->read_pos = rp;
 			cl->read_off = off;
-			fprintf(stderr, "client overflow, skipped %u buffers\n",
-				skipped);
+			skip_log = skipped;
 		}
-		if (rp == wp)
-			return 0;
-
-#ifndef _WIN32
-		crp = rp;
-		coff = off;
-		iovcnt = 0;
-
-		while (crp != wp && iovcnt < SEND_BATCH_MAX_IOV) {
-			idx = crp & ring.slot_mask;
-			slot_len = ring.slots[idx].len;
-
-			if (coff >= slot_len) {
-				crp++;
-				coff = 0;
-				continue;
-			}
-			iov[iovcnt].iov_base = ring.data +
-				(size_t)idx * RING_SLOT_SIZE + coff;
-			iov[iovcnt].iov_len = slot_len - coff;
-			iovcnt++;
-			crp++;
-			coff = 0;
-		}
-
-		if (iovcnt == 0) {
-			/* Only empty slots; advance cursor */
-			cl->read_pos = crp;
-			cl->read_off = coff;
-			continue;
-		}
-
-		memset(&msg, 0, sizeof(msg));
-		msg.msg_iov = iov;
-		msg.msg_iovlen = (size_t)iovcnt;
-		sent = sendmsg(cl->sock, &msg, MSG_DONTWAIT);
-		if (sent < 0) {
-			if (errno == EINTR)
-				continue;
-			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				if (wait_socket_writable(cl->sock, cl) < 0)
-					return -1;
-				continue;
-			}
-			return -1;
-		}
-		if (sent == 0)
-			return -1;
-
-		rem = (size_t)sent;
-		while (rem > 0 && rp != wp) {
+		send_rp = rp;
+		while (rp != wp) {
 			idx = rp & ring.slot_mask;
 			slot_len = ring.slots[idx].len;
-
+			if (slot_len > ring.slot_size) {
+				pthread_mutex_unlock(&ring.lock);
+				return -1;
+			}
 			if (off >= slot_len) {
 				rp++;
 				off = 0;
 				continue;
 			}
-			avail = slot_len - off;
-			if (rem >= avail) {
-				rem -= avail;
-				rp++;
-				off = 0;
-			} else {
-				off += (uint32_t)rem;
-				rem = 0;
-			}
+			memcpy(cl->send_buf,
+			       ring.data + (size_t)idx * ring.slot_size,
+			       slot_len);
+			send_rp = rp;
+			break;
 		}
-		cl->read_pos = rp;
-		cl->read_off = off;
-#else
-		idx = rp & ring.slot_mask;
-		slot_len = ring.slots[idx].len;
-		slot_data = ring.data + (size_t)idx * RING_SLOT_SIZE;
+		if (rp == wp) {
+			cl->read_pos = rp;
+			cl->read_off = off;
+			pthread_mutex_unlock(&ring.lock);
+			if (skip_log)
+				fprintf(stderr,
+					"client overflow, skipped %u buffers\n",
+					skip_log);
+			return 0;
+		}
+		send_len = slot_len - off;
+		pthread_mutex_unlock(&ring.lock);
+		if (skip_log)
+			fprintf(stderr, "client overflow, skipped %u buffers\n",
+				skip_log);
 
-		if (send_all(cl->sock, slot_data, (int)slot_len) < 0)
-			return -1;
-		cl->read_pos = rp + 1;
-		cl->read_off = 0;
+		while (send_len > 0) {
+			int sent;
+			if (do_exit || !atomic_load(&cl->active))
+				return 0;
+#ifndef _WIN32
+			sent = (int)send(cl->sock,
+				(const char *)cl->send_buf + off,
+				(int)send_len, MSG_DONTWAIT);
+#else
+			sent = send(cl->sock,
+				(const char *)cl->send_buf + off,
+				(int)send_len, 0);
 #endif
+			if (sent < 0) {
+#ifdef _WIN32
+				int werr = WSAGetLastError();
+				if (werr == WSAEWOULDBLOCK) {
+					if (wait_socket_writable(cl->sock, cl) < 0)
+						return -1;
+					continue;
+				}
+				if (werr == WSAEINTR)
+					continue;
+#else
+				if (errno == EINTR)
+					continue;
+				if (errno == EAGAIN || errno == EWOULDBLOCK) {
+					if (wait_socket_writable(cl->sock, cl) < 0)
+						return -1;
+					continue;
+				}
+#endif
+				return -1;
+			}
+			if (sent == 0)
+				return -1;
+			off += (uint32_t)sent;
+			send_len -= (uint32_t)sent;
+			cl->read_off = off;
+		}
+		cl->read_pos = send_rp + 1;
+		cl->read_off = 0;
 	}
 	return 0;
 }
@@ -629,13 +701,17 @@ static void *client_cmd_worker(void *arg)
 			if (upconverter_hz)
 				printf("tune hardware %u Hz (relative %u Hz + upconverter %u Hz)\n",
 				       hardware_frequency, requested, upconverter_hz);
-			rtlsdr_set_center_freq(dev, hardware_frequency);
+			if (rtlsdr_set_center_freq(dev, hardware_frequency) >= 0)
+				capture_epoch_advance();
 			break;
 		}
-		case 0x02:
-			printf("set sample rate %u\n", ntohl(cmd.param));
-			rtlsdr_set_sample_rate(dev, ntohl(cmd.param));
+		case 0x02: {
+			unsigned int rate = ntohl(cmd.param);
+			printf("set sample rate %u\n", rate);
+			if (rtlsdr_set_sample_rate(dev, rate) >= 0)
+				capture_epoch_advance();
 			break;
+		}
 		case 0x03: {
 			unsigned int mode = ntohl(cmd.param);
 			printf("set gain mode %u\n", mode);
@@ -734,6 +810,12 @@ static void http_get_settings(void *ctx, struct rtl_tcp_settings *s,
 	s->direct_sampling = rtlsdr_get_direct_sampling(dev);
 	s->ppm = rtlsdr_get_freq_correction(dev);
 	s->bias_tee = bias_tee_state;
+	s->kernel_init = kernel_init_state;
+	snprintf(s->unix_iq_socket, sizeof(s->unix_iq_socket), "%s",
+		 unix_iq_socket_state);
+	s->digital_port = digital_port_state;
+	snprintf(s->digital_socket, sizeof(s->digital_socket), "%s",
+		 digital_socket_state);
 	*tuner_type = (int)rtlsdr_get_tuner_type(dev);
 	pthread_mutex_lock(&clients_mutex);
 	for (i = 0; i < max_clients; i++) {
@@ -780,6 +862,8 @@ static int http_set_frequency(void *ctx, uint32_t frequency)
 		return -1;
 	}
 	r = rtlsdr_set_center_freq(dev, hardware_frequency);
+	if (r >= 0)
+		capture_epoch_advance();
 	pthread_mutex_unlock(&dev_mutex);
 	return r == -2 ? 0 : r;
 }
@@ -790,6 +874,8 @@ static int http_set_sample_rate(void *ctx, uint32_t sample_rate)
 	(void)ctx;
 	pthread_mutex_lock(&dev_mutex);
 	r = rtlsdr_set_sample_rate(dev, sample_rate);
+	if (r >= 0)
+		capture_epoch_advance();
 	pthread_mutex_unlock(&dev_mutex);
 	return r;
 }
@@ -890,6 +976,8 @@ static int http_set_upconverter(void *ctx, uint32_t upconverter)
 		if (r < 0) {
 			upconverter_hz = old_upconverter;
 			rtlsdr_set_center_freq(dev, actual);
+		} else {
+			capture_epoch_advance();
 		}
 	}
 	pthread_mutex_unlock(&dev_mutex);
@@ -909,6 +997,163 @@ static const struct rtl_tcp_http_ops http_ops = {
 	http_set_bias_tee,
 	http_set_upconverter,
 	http_is_ready
+};
+
+/* ======================================================================
+ * Digital bundle capture interface (reads the shared rtl_tcp ring)
+ * ====================================================================== */
+
+static int digital_capture_snapshot(void *ctx,
+	struct rtl_tcp_digital_capture_snapshot *snapshot)
+{
+	uint32_t hardware_freq, sample_rate, logical_freq;
+
+	(void)ctx;
+	if (!snapshot || !dev)
+		return -1;
+	pthread_mutex_lock(&dev_mutex);
+	hardware_freq = rtlsdr_get_center_freq(dev);
+	sample_rate = rtlsdr_get_sample_rate(dev);
+	logical_freq = hardware_to_logical_frequency(hardware_freq);
+	pthread_mutex_lock(&ring.lock);
+	if (!ring.data || !sample_rate) {
+		pthread_mutex_unlock(&ring.lock);
+		pthread_mutex_unlock(&dev_mutex);
+		return -1;
+	}
+	snapshot->center_freq_hz = logical_freq;
+	snapshot->sample_rate_hz = sample_rate;
+	snapshot->epoch = ring.epoch;
+	snapshot->slot_size = ring.slot_size;
+	snapshot->cursor.pos = atomic_load_explicit(&ring.write_pos,
+		memory_order_acquire);
+	snapshot->cursor.gap_count = ring.gap_count;
+	snapshot->cursor.epoch = ring.epoch;
+	pthread_mutex_unlock(&ring.lock);
+	pthread_mutex_unlock(&dev_mutex);
+	return 0;
+}
+
+static int digital_capture_read(void *ctx,
+	struct rtl_tcp_digital_capture_cursor *cursor,
+	uint8_t *dst, size_t capacity,
+	struct rtl_tcp_digital_capture_info *info)
+{
+	unsigned int rp, wp, behind;
+
+	(void)ctx;
+	if (!cursor || !dst || !info)
+		return RTL_TCP_DIGITAL_CAPTURE_ERROR;
+	pthread_mutex_lock(&ring.lock);
+	if (!ring.data) {
+		pthread_mutex_unlock(&ring.lock);
+		return RTL_TCP_DIGITAL_CAPTURE_ERROR;
+	}
+	if (cursor->gap_count != ring.gap_count) {
+		pthread_mutex_unlock(&ring.lock);
+		return RTL_TCP_DIGITAL_CAPTURE_GAP;
+	}
+	rp = (unsigned int)cursor->pos;
+	wp = atomic_load_explicit(&ring.write_pos, memory_order_acquire);
+	behind = wp - rp;
+	if (behind > ring.slot_count) {
+		pthread_mutex_unlock(&ring.lock);
+		return RTL_TCP_DIGITAL_CAPTURE_GAP;
+	}
+	while (rp != wp) {
+		struct ring_slot *slot = &ring.slots[rp & ring.slot_mask];
+
+		if (slot->len == 0 || slot->epoch == 0) {
+			rp++;
+			cursor->pos = (uint64_t)rp;
+			continue;
+		}
+		if (slot->epoch != cursor->epoch) {
+			pthread_mutex_unlock(&ring.lock);
+			return RTL_TCP_DIGITAL_CAPTURE_EPOCH;
+		}
+		if ((slot->len & 1) || slot->len > capacity ||
+		    slot->len > ring.slot_size) {
+			pthread_mutex_unlock(&ring.lock);
+			return RTL_TCP_DIGITAL_CAPTURE_GAP;
+		}
+		if (cursor->gap_count != slot->gap_count) {
+			pthread_mutex_unlock(&ring.lock);
+			return RTL_TCP_DIGITAL_CAPTURE_GAP;
+		}
+		memcpy(dst, ring.data +
+			(size_t)(rp & ring.slot_mask) * ring.slot_size,
+		       slot->len);
+		info->len = slot->len;
+		info->slot_start_sample = slot->start_sample;
+		info->slot_epoch = slot->epoch;
+		cursor->pos = (uint64_t)(rp + 1);
+		pthread_mutex_unlock(&ring.lock);
+		return RTL_TCP_DIGITAL_CAPTURE_DATA;
+	}
+	pthread_mutex_unlock(&ring.lock);
+	return RTL_TCP_DIGITAL_CAPTURE_EMPTY;
+}
+
+static void digital_capture_wait(void *ctx, int timeout_ms)
+{
+	struct timespec ts;
+
+	(void)ctx;
+	if (timeout_ms < 1)
+		timeout_ms = 1;
+#ifdef _WIN32
+	{
+		struct timeval tv;
+		gettimeofday(&tv, NULL);
+		ts.tv_sec = tv.tv_sec + timeout_ms / 1000;
+		ts.tv_nsec = (tv.tv_usec * 1000L) +
+			(long)(timeout_ms % 1000) * 1000000L;
+		if (ts.tv_nsec >= 1000000000L) {
+			ts.tv_sec++;
+			ts.tv_nsec -= 1000000000L;
+		}
+	}
+#else
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += timeout_ms / 1000;
+	ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+	if (ts.tv_nsec >= 1000000000L) {
+		ts.tv_sec++;
+		ts.tv_nsec -= 1000000000L;
+	}
+#endif
+	pthread_mutex_lock(&data_mutex);
+	pthread_cond_timedwait(&data_cond, &data_mutex, &ts);
+	pthread_mutex_unlock(&data_mutex);
+}
+
+static int digital_capture_current(void *ctx, uint64_t epoch)
+{
+	uint64_t current;
+
+	(void)ctx;
+	pthread_mutex_lock(&ring.lock);
+	current = ring.epoch;
+	pthread_mutex_unlock(&ring.lock);
+	return current == epoch;
+}
+
+static void digital_capture_wake(void *ctx)
+{
+	(void)ctx;
+	pthread_mutex_lock(&data_mutex);
+	pthread_cond_broadcast(&data_cond);
+	pthread_mutex_unlock(&data_mutex);
+}
+
+static const struct rtl_tcp_digital_capture_ops digital_capture_ops = {
+	NULL,
+	digital_capture_snapshot,
+	digital_capture_read,
+	digital_capture_wait,
+	digital_capture_current,
+	digital_capture_wake
 };
 
 /* ======================================================================
@@ -969,6 +1214,14 @@ static int add_client(SOCKET sock, int read_only)
 		return -1;
 	}
 
+	clients[i].send_buf = (unsigned char *)malloc(ring.slot_size);
+	if (!clients[i].send_buf) {
+		pthread_mutex_unlock(&clients_mutex);
+		closesocket(sock);
+		fprintf(stderr, "out of memory allocating client send buffer\n");
+		return -1;
+	}
+
 	clients[i].sock = sock;
 	atomic_store(&clients[i].active, 1);
 	clients[i].state = CLIENT_ACTIVE;
@@ -985,6 +1238,8 @@ static int add_client(SOCKET sock, int read_only)
 	/* Launch send and command threads for this client */
 	if (pthread_create(&clients[i].send_thread, NULL, client_send_worker, &clients[i]) != 0) {
 		pthread_mutex_lock(&clients_mutex);
+		free(clients[i].send_buf);
+		clients[i].send_buf = NULL;
 		clients[i].state = CLIENT_FREE;
 		clients[i].sock = -1;
 		atomic_store(&clients[i].active, 0);
@@ -1001,6 +1256,8 @@ static int add_client(SOCKET sock, int read_only)
 		pthread_mutex_unlock(&data_mutex);
 		pthread_join(clients[i].send_thread, NULL);
 		pthread_mutex_lock(&clients_mutex);
+		free(clients[i].send_buf);
+		clients[i].send_buf = NULL;
 		clients[i].state = CLIENT_FREE;
 		clients[i].sock = -1;
 		client_count--;
@@ -1046,6 +1303,8 @@ static void remove_client(int idx)
 	pthread_join(cmd_thread, NULL);
 
 	closesocket(sock);
+	free(clients[idx].send_buf);
+	clients[idx].send_buf = NULL;
 
 	pthread_mutex_lock(&clients_mutex);
 	clients[idx].sock = -1;
@@ -1087,6 +1346,68 @@ static void *reaper_thread(void *arg)
 		}
 	}
 	return NULL;
+}
+
+#ifndef _WIN32
+static int start_unix_iq_listener(const char *path, int backlog,
+	char *errbuf, size_t errbuf_len)
+{
+	int fd = rtl_tcp_unix_listen(path, backlog, errbuf, errbuf_len);
+	int flags;
+
+	if (fd < 0)
+		return -1;
+	flags = fcntl(fd, F_GETFL, 0);
+	if (flags >= 0)
+		fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	unix_iq_listensocket = fd;
+	unix_iq_enabled = 1;
+	return 0;
+}
+#endif
+
+static void stop_unix_iq_listener(void)
+{
+	if (!unix_iq_enabled)
+		return;
+	closesocket(unix_iq_listensocket);
+	unix_iq_listensocket = SOCKET_INVALID;
+	unix_iq_enabled = 0;
+#ifndef _WIN32
+	if (unix_iq_socket_state[0])
+		unlink(unix_iq_socket_state);
+#endif
+}
+
+static int accept_client_from(SOCKET listener, int read_only, int is_unix)
+{
+	struct sockaddr_storage remote;
+	socklen_t rlen = sizeof(remote);
+	SOCKET client_sock;
+	int rc;
+
+	client_sock = accept(listener, (struct sockaddr *)&remote, &rlen);
+	if (client_sock == SOCKET_ERROR || client_sock == SOCKET_INVALID)
+		return -1;
+	if (is_unix) {
+		printf("client connecting (unix IQ%s)\n",
+		       read_only ? ", read-only" : "");
+	} else {
+		char remhostinfo[NI_MAXHOST];
+		char remportinfo[NI_MAXSERV];
+		if (getnameinfo((struct sockaddr *)&remote, rlen,
+				remhostinfo, NI_MAXHOST,
+				remportinfo, NI_MAXSERV,
+				NI_NUMERICSERV | NI_NUMERICHOST) != 0) {
+			snprintf(remhostinfo, sizeof(remhostinfo), "?");
+			snprintf(remportinfo, sizeof(remportinfo), "?");
+		}
+		printf("client connecting%s: %s:%s\n",
+		       read_only ? " (read-only)" : "",
+		       remhostinfo, remportinfo);
+	}
+	rc = add_client(client_sock, read_only);
+	return rc;
 }
 
 /* ======================================================================
@@ -1244,11 +1565,14 @@ static int load_config_file(const char *path,
 			    const char **addr, const char **port,
 			    const char **ro_port, const char **web_port,
 			    const char **control_socket,
+			    const char **unix_iq_socket,
+			    const char **digital_socket, int *digital_port,
 			    uint32_t *frequency, uint32_t *upconverter,
 			    uint32_t *samp_rate, int *gain,
 			    int *dev_index, int *dev_given,
 			    int *ppm_error, int *enable_digital_agc,
 			    int *enable_biastee, int *direct_sampling,
+			    int *kernel_init,
 			    uint32_t *buf_num, uint32_t *xfer_buf_len,
 			    unsigned int *ring_slots, int *max_clients)
 {
@@ -1363,6 +1687,32 @@ static int load_config_file(const char *path,
 				return -1;
 			}
 			*control_socket = strdup(value);
+		} else if (strcmp(key, "unix_iq_socket") == 0 ||
+			   strcmp(key, "iq_unix_socket") == 0 ||
+			   strcmp(key, "stream_socket") == 0) {
+			if (strlen(value) >= 108) {
+				fprintf(stderr, "%s:%d: unix_iq_socket path too long\n",
+					path, line_no);
+				fclose(f);
+				return -1;
+			}
+			*unix_iq_socket = strdup(value);
+		} else if (strcmp(key, "digital_port") == 0) {
+			if (parse_int_range(value, 0, 65535, &iv) < 0) {
+				fprintf(stderr, "%s:%d: invalid digital_port: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*digital_port = (int)iv;
+		} else if (strcmp(key, "digital_socket") == 0) {
+			if (strlen(value) >= 108) {
+				fprintf(stderr, "%s:%d: digital_socket path too long\n",
+					path, line_no);
+				fclose(f);
+				return -1;
+			}
+			*digital_socket = strdup(value);
 		} else if (strcmp(key, "frequency") == 0 ||
 			   strcmp(key, "freq") == 0) {
 			if (parse_u32_frequency(value, &uv) < 0) {
@@ -1443,6 +1793,16 @@ static int load_config_file(const char *path,
 				fclose(f);
 				return -1;
 			}
+		} else if (strcmp(key, "kernel_init") == 0 ||
+			   strcmp(key, "kernel_sdr_init") == 0 ||
+			   strcmp(key, "kernel_sdr") == 0) {
+			if (parse_bool_value(value, &bv) < 0) {
+				fprintf(stderr, "%s:%d: invalid kernel_init: %s\n",
+					path, line_no, value);
+				fclose(f);
+				return -1;
+			}
+			*kernel_init = bv;
 		} else if (strcmp(key, "buffers") == 0 ||
 			   strcmp(key, "num_buffers") == 0 ||
 			   strcmp(key, "buf_num") == 0) {
@@ -1530,6 +1890,10 @@ void usage(void)
 	printf("\t[-w HTTP control port (default: %s, 0 disables)]\n",
 	       DEFAULT_HTTP_PORT_STR);
 	printf("\t[-S control socket path (Unix-domain JSON/health API)]\n");
+	printf("\t[-U path Unix-domain IQ stream socket (standard RTL-TCP protocol)]\n");
+	printf("\t[--unix-iq-socket path alias for -U]\n");
+	printf("\t[--digital-port port TCP digital bundle port (default: 0, disabled)]\n");
+	printf("\t[--digital-socket path Unix digital bundle socket (default: disabled)]\n");
 	printf("\t[-C config file (key=value; CLI options override file)]\n");
 	exit(1);
 }
@@ -1546,6 +1910,9 @@ int main(int argc, char **argv)
 	const char *ro_port = DEFAULT_RO_PORT_STR;
 	const char *web_port = DEFAULT_HTTP_PORT_STR;
 	const char *control_socket = NULL;
+	const char *unix_iq_socket = NULL;
+	const char *digital_socket = NULL;
+	int digital_port = 0;
 	struct rtl_tcp_http_server *http_server = NULL;
 	struct rtl_tcp_http_server *unix_http_server = NULL;
 	uint32_t frequency = 100000000, samp_rate = DEFAULT_SAMPLE_RATE_HZ;
@@ -1600,16 +1967,28 @@ int main(int argc, char **argv)
 		    load_config_file(config_path,
 				     &addr, &port, &ro_port, &web_port,
 				     &control_socket,
+				     &unix_iq_socket,
+				     &digital_socket, &digital_port,
 				     &frequency, &upconverter, &samp_rate,
 				     &gain, &dev_index, &dev_given,
 				     &ppm_error, &enable_digital_agc,
 				     &enable_biastee, &direct_sampling,
+				     &kernel_init,
 				     &buf_num, &xfer_buf_len,
 				     &ring_slots, &max_clients) < 0)
 			exit(1);
 	}
 
-	while ((opt = getopt(argc, argv, "a:p:r:f:u:g:s:b:L:n:d:P:TADKc:w:S:C:")) != -1) {
+	{
+		static const struct option long_options[] = {
+			{"unix-iq-socket", required_argument, NULL, 'U'},
+			{"digital-port", required_argument, NULL, 1001},
+			{"digital-socket", required_argument, NULL, 1002},
+			{NULL, 0, NULL, 0}
+		};
+		while ((opt = getopt_long(argc, argv,
+				"a:p:r:f:u:g:s:b:L:n:d:P:TADKc:w:S:C:U:",
+				long_options, NULL)) != -1) {
 		switch (opt) {
 		case 'd':
 			dev_index = verbose_device_search(optarg);
@@ -1693,9 +2072,25 @@ int main(int argc, char **argv)
 		case 'S':
 			control_socket = strdup(optarg);
 			break;
+		case 'U':
+			unix_iq_socket = strdup(optarg);
+			break;
+		case 1001: {
+			long v;
+			if (parse_int_range(optarg, 0, 65535, &v) < 0) {
+				fprintf(stderr, "Invalid digital port %s\n", optarg);
+				exit(1);
+			}
+			digital_port = (int)v;
+			break;
+		}
+		case 1002:
+			digital_socket = strdup(optarg);
+			break;
 		default:
 			usage();
 			break;
+		}
 		}
 	}
 
@@ -1708,6 +2103,24 @@ int main(int argc, char **argv)
 	http_port_state = (web_port && strcmp(web_port, "0") != 0) ?
 		atoi(web_port) : 0;
 	upconverter_hz = upconverter;
+	kernel_init_state = kernel_init ? 1 : 0;
+	digital_port_state = digital_port;
+	if (unix_iq_socket && *unix_iq_socket) {
+		if (strlen(unix_iq_socket) >= sizeof(unix_iq_socket_state)) {
+			fprintf(stderr, "unix_iq_socket path too long\n");
+			exit(1);
+		}
+		snprintf(unix_iq_socket_state, sizeof(unix_iq_socket_state),
+			 "%s", unix_iq_socket);
+	}
+	if (digital_socket && *digital_socket) {
+		if (strlen(digital_socket) >= sizeof(digital_socket_state)) {
+			fprintf(stderr, "digital_socket path too long\n");
+			exit(1);
+		}
+		snprintf(digital_socket_state, sizeof(digital_socket_state),
+			 "%s", digital_socket);
+	}
 	snprintf(listen_address_state, sizeof(listen_address_state), "%s", addr);
 	if (logical_to_hardware_frequency(frequency, &tune_frequency) < 0) {
 		fprintf(stderr,
@@ -1843,17 +2256,18 @@ int main(int argc, char **argv)
 	pthread_mutex_init(&data_mutex, NULL);
 	pthread_cond_init(&data_cond, NULL);
 
-	/* Initialize ring buffer */
-	if (ring_init(&ring, ring_slots) < 0) {
-		fprintf(stderr, "Failed to allocate ring buffer (%u x %d = %zu bytes)\n",
-			ring.slot_count, RING_SLOT_SIZE,
-			(size_t)ring.slot_count * RING_SLOT_SIZE);
+	/* Initialize ring buffer with a stride right-sized to -L. */
+	if (ring_init(&ring, ring_slots, xfer_buf_len) < 0) {
+		fprintf(stderr,
+			"Failed to allocate ring buffer (%u x %u = %zu bytes)\n",
+			ring_slots, xfer_buf_len,
+			(size_t)ring_slots * xfer_buf_len);
 		rtlsdr_close(dev);
 		exit(1);
 	}
-	fprintf(stderr, "Ring buffer: %u slots x %u KB = %zu MB\n",
-		ring.slot_count, RING_SLOT_SIZE / 1024,
-		(size_t)ring.slot_count * RING_SLOT_SIZE / (1024 * 1024));
+	fprintf(stderr, "Ring buffer: %u slots x %u bytes = %zu KB\n",
+		ring.slot_count, xfer_buf_len,
+		(size_t)ring.slot_count * xfer_buf_len / 1024);
 	fprintf(stderr, "USB transfers: %u buffers x %u bytes, client send buffer: %d KB\n",
 		buf_num ? buf_num : 15u, xfer_buf_len,
 		CLIENT_SNDBUF_SIZE / 1024);
@@ -1955,6 +2369,24 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (unix_iq_socket && *unix_iq_socket) {
+#ifdef _WIN32
+		fprintf(stderr,
+			"WARNING: unix_iq_socket is not supported on Windows\n");
+#else
+		char sock_err[256];
+		if (start_unix_iq_listener(unix_iq_socket, max_clients,
+					   sock_err, sizeof(sock_err)) == 0) {
+			printf("rtl_tcp: Unix IQ stream on %s (standard RTL-TCP protocol)\n",
+			       unix_iq_socket);
+		} else {
+			fprintf(stderr,
+				"WARNING: failed to start Unix IQ socket %s: %s\n",
+				unix_iq_socket, sock_err);
+		}
+#endif
+	}
+
 	if (web_port && strcmp(web_port, "0") != 0) {
 		char http_err[256];
 		http_server = rtl_tcp_http_start(addr, web_port, &http_ops,
@@ -1989,9 +2421,35 @@ int main(int argc, char **argv)
 		fprintf(stderr, "WARNING: Failed to start async USB reader thread.\n");
 	}
 
+	if (digital_port_state > 0 || digital_socket_state[0]) {
+		struct rtl_tcp_digital_server_config dcfg;
+		char derr[256];
+		memset(&dcfg, 0, sizeof(dcfg));
+		snprintf(dcfg.address, sizeof(dcfg.address), "%s", addr);
+		dcfg.tcp_port = digital_port_state;
+		snprintf(dcfg.unix_socket, sizeof(dcfg.unix_socket), "%s",
+			 digital_socket_state);
+		dcfg.max_clients = RTL_TCP_DIGITAL_MAX_CLIENTS;
+		dcfg.request_timeout_ms = 5000;
+		dcfg.frame_timeout_ms = 5000;
+		digital_server = rtl_tcp_digital_server_start(&dcfg,
+			&digital_capture_ops, derr, sizeof(derr));
+		if (!digital_server) {
+			fprintf(stderr,
+				"WARNING: failed to start digital bundle listener: %s\n",
+				derr);
+		} else {
+			if (digital_port_state > 0)
+				printf("rtl_tcp: digital bundle TCP on %s:%d\n",
+				       addr, digital_port_state);
+			if (digital_socket_state[0])
+				printf("rtl_tcp: digital bundle Unix socket on %s\n",
+				       digital_socket_state);
+		}
+	}
+
 	/* Accept loop: continuously accept new clients */
 	while (!do_exit) {
-		SOCKET client_sock;
 		SOCKET maxfd = listensocket;
 		FD_ZERO(&readfds);
 		FD_SET(listensocket, &readfds);
@@ -1999,6 +2457,11 @@ int main(int argc, char **argv)
 			FD_SET(ro_listensocket, &readfds);
 			if (ro_listensocket > maxfd)
 				maxfd = ro_listensocket;
+		}
+		if (unix_iq_enabled) {
+			FD_SET(unix_iq_listensocket, &readfds);
+			if (unix_iq_listensocket > maxfd)
+				maxfd = unix_iq_listensocket;
 		}
 		tv.tv_sec = 1;
 		tv.tv_usec = 0;
@@ -2009,30 +2472,20 @@ int main(int argc, char **argv)
 		if (r <= 0)
 			continue;
 
-		if (FD_ISSET(listensocket, &readfds)) {
-			rlen = sizeof(remote);
-			client_sock = accept(listensocket, (struct sockaddr *)&remote, &rlen);
-			if (client_sock != SOCKET_ERROR && client_sock != SOCKET_INVALID) {
-				getnameinfo((struct sockaddr *)&remote, rlen,
-					    remhostinfo, NI_MAXHOST,
-					    remportinfo, NI_MAXSERV, NI_NUMERICSERV);
-				printf("client connecting: %s:%s\n", remhostinfo, remportinfo);
-				add_client(client_sock, 0);
-			}
-		}
+		if (FD_ISSET(listensocket, &readfds))
+			accept_client_from(listensocket, 0, 0);
 
-		if (ro_enabled && FD_ISSET(ro_listensocket, &readfds)) {
-			rlen = sizeof(remote);
-			client_sock = accept(ro_listensocket, (struct sockaddr *)&remote, &rlen);
-			if (client_sock != SOCKET_ERROR && client_sock != SOCKET_INVALID) {
-				getnameinfo((struct sockaddr *)&remote, rlen,
-					    remhostinfo, NI_MAXHOST,
-					    remportinfo, NI_MAXSERV, NI_NUMERICSERV);
-				printf("client connecting (read-only): %s:%s\n",
-				       remhostinfo, remportinfo);
-				add_client(client_sock, 1);
-			}
-		}
+		if (ro_enabled && FD_ISSET(ro_listensocket, &readfds))
+			accept_client_from(ro_listensocket, 1, 0);
+
+		if (unix_iq_enabled &&
+		    FD_ISSET(unix_iq_listensocket, &readfds))
+			accept_client_from(unix_iq_listensocket, 0, 1);
+	}
+
+	if (digital_server) {
+		rtl_tcp_digital_server_stop(digital_server);
+		digital_server = NULL;
 	}
 
 	/* Shutdown: cancel async reading */
@@ -2066,6 +2519,7 @@ int main(int argc, char **argv)
 	rtlsdr_close(dev);
 	if (ro_enabled)
 		closesocket(ro_listensocket);
+	stop_unix_iq_listener();
 	closesocket(listensocket);
 
 #ifdef _WIN32

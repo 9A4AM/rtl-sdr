@@ -49,6 +49,8 @@ static volatile sig_atomic_t reload_requested = 0;
 struct sentinel_instance {
 	char name[64];
 	char socket_path[108];
+	char unix_iq_path[108];
+	char digital_socket_path[108];
 	char conf_path[512];
 	char *child_conf;
 	size_t child_conf_len;
@@ -444,6 +446,93 @@ static int load_sentinel_config(const char *path, struct sentinel_config *cfg)
 					fclose(f);
 					return -1;
 				}
+			} else if (strcmp(key, "unix_iq_socket") == 0 ||
+				   strcmp(key, "iq_unix_socket") == 0 ||
+				   strcmp(key, "stream_socket") == 0) {
+				char resolved[512];
+				if (value[0] == '/') {
+					snprintf(resolved, sizeof(resolved),
+						 "%s", value);
+				} else {
+					snprintf(resolved, sizeof(resolved),
+						 "%s/%s", cfg->socket_dir, value);
+				}
+				if (strlen(resolved) >=
+				    sizeof(inst->unix_iq_path)) {
+					fprintf(stderr,
+						"%s:%d: unix_iq_socket path too long\n",
+						path, line_no);
+					fclose(f);
+					return -1;
+				}
+				snprintf(inst->unix_iq_path,
+					 sizeof(inst->unix_iq_path),
+					 "%s", resolved);
+				if (append_child_conf_kv(inst, "unix_iq_socket",
+							 resolved) < 0) {
+					fprintf(stderr, "%s:%d: out of memory\n",
+						path, line_no);
+					fclose(f);
+					return -1;
+				}
+			} else if (strcmp(key, "digital_socket") == 0) {
+				char resolved[512];
+				if (value[0] == '/') {
+					snprintf(resolved, sizeof(resolved),
+						 "%s", value);
+				} else {
+					snprintf(resolved, sizeof(resolved),
+						 "%s/%s", cfg->socket_dir, value);
+				}
+				if (strlen(resolved) >=
+				    sizeof(inst->digital_socket_path)) {
+					fprintf(stderr,
+						"%s:%d: digital_socket path too long\n",
+						path, line_no);
+					fclose(f);
+					return -1;
+				}
+				snprintf(inst->digital_socket_path,
+					 sizeof(inst->digital_socket_path),
+					 "%s", resolved);
+				if (append_child_conf_kv(inst, "digital_socket",
+							 resolved) < 0) {
+					fprintf(stderr, "%s:%d: out of memory\n",
+						path, line_no);
+					fclose(f);
+					return -1;
+				}
+			} else if (strcmp(key, "digital_port") == 0) {
+				if (parse_int_range(value, 0, 65535, &iv) < 0) {
+					fprintf(stderr, "%s:%d: invalid digital_port: %s\n",
+						path, line_no, value);
+					fclose(f);
+					return -1;
+				}
+				if (append_child_conf_kv(inst, "digital_port",
+							 value) < 0) {
+					fprintf(stderr, "%s:%d: out of memory\n",
+						path, line_no);
+					fclose(f);
+					return -1;
+				}
+			} else if (strcmp(key, "kernel_init") == 0 ||
+				   strcmp(key, "kernel_sdr_init") == 0 ||
+				   strcmp(key, "kernel_sdr") == 0) {
+				int b;
+				if (parse_bool(value, &b) < 0) {
+					fprintf(stderr, "%s:%d: invalid kernel_init: %s\n",
+						path, line_no, value);
+					fclose(f);
+					return -1;
+				}
+				if (append_child_conf_kv(inst, "kernel_init",
+							 b ? "true" : "false") < 0) {
+					fprintf(stderr, "%s:%d: out of memory\n",
+						path, line_no);
+					fclose(f);
+					return -1;
+				}
 			} else {
 				if (append_child_conf_line(inst, original_line) < 0) {
 					fprintf(stderr, "%s:%d: out of memory\n",
@@ -781,6 +870,7 @@ struct save_values {
 	int direct_sampling;
 	int ppm;
 	int bias_tee;
+	int kernel_init;
 };
 
 struct save_field {
@@ -879,12 +969,18 @@ static int parse_live_settings(const char *json, struct save_values *v)
 	v->ppm = (int)l;
 	if (json_field_bool(json, "bias_tee", &v->bias_tee) < 0)
 		return -1;
+	if (json_field_value(json, "kernel_init")) {
+		if (json_field_bool(json, "kernel_init", &v->kernel_init) < 0)
+			return -1;
+	} else {
+		v->kernel_init = 0;
+	}
 	v->present = 1;
 	return 0;
 }
 
 static int build_save_fields(const struct save_values *v,
-			     struct save_field fields[8])
+			     struct save_field fields[16])
 {
 	int n = 0;
 
@@ -914,18 +1010,22 @@ static int build_save_fields(const struct save_values *v,
 	snprintf(fields[n].value, sizeof(fields[n].value), "%s",
 		 v->bias_tee ? "true" : "false");
 	fields[n++].key = "bias_tee";
+	snprintf(fields[n].value, sizeof(fields[n].value), "%s",
+		 v->kernel_init ? "true" : "false");
+	fields[n++].key = "kernel_init";
 	return n;
 }
 
 static int save_key_index(const char *key)
 {
-	static const char *keys[8] = {
+	static const char *keys[9] = {
 		"frequency", "upconverter", "sample_rate", "gain",
-		"ppm", "digital_agc", "direct_sampling", "bias_tee"
+		"ppm", "digital_agc", "direct_sampling", "bias_tee",
+		"kernel_init"
 	};
 	int i;
 
-	for (i = 0; i < 8; i++) {
+	for (i = 0; i < 9; i++) {
 		if (strcmp(key, keys[i]) == 0)
 			return i;
 	}
@@ -981,7 +1081,7 @@ static int save_sentinel_config(struct sentinel_config *cfg,
 				char *errbuf, size_t errlen)
 {
 	struct save_values values[SENTINEL_MAX_INSTANCES];
-	struct save_field fields[SENTINEL_MAX_INSTANCES][8];
+	struct save_field fields[SENTINEL_MAX_INSTANCES][16];
 	int nfields[SENTINEL_MAX_INSTANCES];
 	int i;
 	FILE *in = NULL;
@@ -989,7 +1089,7 @@ static int save_sentinel_config(struct sentinel_config *cfg,
 	char line[2048];
 	char tmp_path[640];
 	int cur_idx = -1;
-	int written[8] = {0};
+	int written[16] = {0};
 	int only_idx = -1;
 	struct stat st;
 	mode_t mode = 0644;
@@ -1469,6 +1569,10 @@ static int reload_sentinel_config(struct sentinel_config *cfg, int *listen_fd,
 		if (oi->pid > 0)
 			terminate_instance(oi);
 		unlink(oi->socket_path);
+		if (oi->unix_iq_path[0])
+			unlink(oi->unix_iq_path);
+		if (oi->digital_socket_path[0])
+			unlink(oi->digital_socket_path);
 		if (ni < 0 || !cfg->instances[ni].enabled)
 			unlink(oi->conf_path);
 		free(oi->child_conf);
@@ -1873,6 +1977,10 @@ static void shutdown_children(struct sentinel_config *cfg)
 			inst->pid = 0;
 		}
 		unlink(inst->socket_path);
+		if (inst->unix_iq_path[0])
+			unlink(inst->unix_iq_path);
+		if (inst->digital_socket_path[0])
+			unlink(inst->digital_socket_path);
 		unlink(inst->conf_path);
 	}
 }

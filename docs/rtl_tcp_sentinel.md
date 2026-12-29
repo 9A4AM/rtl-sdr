@@ -167,6 +167,10 @@ Syntax:
 |-----|---------|
 | `enabled` | Sentinel-only boolean; `false` keeps the section but does not start/proxy it |
 | `socket` (aliases `control_socket`, `unix_socket`) | Optional Unix control socket path; relative paths are relative to `socket_dir`; default `<socket_dir>/<name>.sock`; max 107 characters |
+| `unix_iq_socket` (aliases `iq_unix_socket`, `stream_socket`) | Optional Unix-domain standard RTL-TCP IQ stream socket; relative paths are resolved against `socket_dir`; max 107 characters |
+| `digital_port` | Optional TCP digital bundle port; `0` disables (default) |
+| `digital_socket` | Optional Unix-domain digital bundle socket; relative paths are resolved against `socket_dir`; max 107 characters |
+| `kernel_init` (aliases `kernel_sdr_init`, `kernel_sdr`) | Apply the Linux kernel `rtl2832_sdr.c` SDR init sequence boolean (default off); validated and forwarded to the child config |
 | `address` | Child rtl_tcp listen address; defaults to the global `address` |
 | `port` | Child control + IQ TCP port (default `1234` in rtl_tcp) |
 | `readonly_port` | Child read-only IQ port; `0` disables (default `1235`) |
@@ -201,7 +205,11 @@ Notes:
 ## Web control, API, save and reload
 
 The aggregated page polls `/api/instances` every second. It shows the device
-list after the header and per-instance controls below it.
+list after the header and per-instance controls below it. The **Clients &
+Ports** panel also displays the child's Unix IQ socket, digital TCP port,
+digital Unix socket, and whether the kernel SDR init sequence is applied, so
+the new transport additions and the previously-added `kernel_init` startup
+option are visible per instance.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
@@ -232,10 +240,11 @@ Health behavior:
 
 - Web button **Save to config** or `POST /api/save`.
 - Saves `frequency`, `upconverter`, `sample_rate`, `gain`, `ppm`,
-  `digital_agc`, `direct_sampling`, and `bias_tee` into the existing sentinel
-  config file.
+  `digital_agc`, `direct_sampling`, `bias_tee`, and `kernel_init` into the
+  existing sentinel config file.
 - Rewrites atomically through a temp file + rename, preserving comments,
-  global options, section order, and unrelated keys.
+  global options, section order, and unrelated keys (including the new
+  `unix_iq_socket`, `digital_port`, and `digital_socket` listener options).
 - The config file must be writable inside the container/bind mount. If mounted
   read-only, Save returns an error.
 

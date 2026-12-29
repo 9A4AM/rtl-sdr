@@ -606,3 +606,18 @@ void rtlsdr_dsp_reset(struct rtlsdr_dsp *dsp)
 		st->counter = 0;
 	}
 }
+
+uint64_t rtlsdr_dsp_delay_samples(const struct rtlsdr_dsp *dsp)
+{
+	uint64_t prod = 1, delay = 0;
+	int i;
+
+	if (!dsp)
+		return 0;
+	for (i = 0; i < dsp->num_stages; i++) {
+		const struct dsp_stage *st = &dsp->stages[i];
+		delay += prod * ((uint64_t)(st->num_taps - 1) / 2);
+		prod *= (uint64_t)st->decimation;
+	}
+	return delay;
+}

@@ -37,6 +37,7 @@
 
 #include "rtl_tcp_http.h"
 #include "rtl_tcp_http_page.h"
+#include "rtl_tcp_unix.h"
 
 #ifdef _WIN32
 typedef int socklen_t;
@@ -287,9 +288,8 @@ static int build_settings_json(const struct rtl_tcp_http_ops *ops,
 		    "\"gain\":%d,\"gain_mode\":\"%s\","
 		    "\"digital_agc\":%s,"
 		    "\"direct_sampling\":%d,\"ppm\":%d,"
-		    "\"bias_tee\":%s,\"clients\":%d,\"max_clients\":%d,"
-		    "\"control_port\":%d,\"readonly_port\":%d,\"http_port\":%d,"
-		    "\"tuner_type\":%d,\"gains\":[",
+		    "\"bias_tee\":%s,\"kernel_init\":%s,"
+		    "\"unix_iq_socket\":",
 		    (unsigned int)s.frequency,
 		    (unsigned int)s.actual_frequency,
 		    (unsigned int)s.upconverter,
@@ -298,6 +298,16 @@ static int build_settings_json(const struct rtl_tcp_http_ops *ops,
 		    s.digital_agc ? "true" : "false",
 		    s.direct_sampling, s.ppm,
 		    s.bias_tee ? "true" : "false",
+		    s.kernel_init ? "true" : "false") < 0 ||
+	    appendf_json_string(buf, bufsz, &off, s.unix_iq_socket) < 0 ||
+	    appendf(buf, bufsz, &off,
+		    ",\"digital_port\":%d,\"digital_socket\":",
+		    s.digital_port) < 0 ||
+	    appendf_json_string(buf, bufsz, &off, s.digital_socket) < 0 ||
+	    appendf(buf, bufsz, &off,
+		    ",\"clients\":%d,\"max_clients\":%d,"
+		    "\"control_port\":%d,\"readonly_port\":%d,\"http_port\":%d,"
+		    "\"tuner_type\":%d,\"gains\":[",
 		    s.clients, s.max_clients,
 		    s.control_port, s.readonly_port, s.http_port,
 		    tuner_type) < 0)
@@ -389,6 +399,30 @@ static int build_field_json(const struct rtl_tcp_http_ops *ops,
 		return appendf(buf, bufsz, &off,
 			       "{\"ok\":true,\"bias_tee\":%s}\n",
 			       s.bias_tee ? "true" : "false");
+	if (strcmp(field, "kernel_init") == 0)
+		return appendf(buf, bufsz, &off,
+			       "{\"ok\":true,\"kernel_init\":%s}\n",
+			       s.kernel_init ? "true" : "false");
+	if (strcmp(field, "unix_iq_socket") == 0) {
+		if (appendf(buf, bufsz, &off,
+			    "{\"ok\":true,\"unix_iq_socket\":") < 0 ||
+		    appendf_json_string(buf, bufsz, &off, s.unix_iq_socket) < 0 ||
+		    appendf(buf, bufsz, &off, "}\n") < 0)
+			return -1;
+		return 0;
+	}
+	if (strcmp(field, "digital_port") == 0)
+		return appendf(buf, bufsz, &off,
+			       "{\"ok\":true,\"digital_port\":%d}\n",
+			       s.digital_port);
+	if (strcmp(field, "digital_socket") == 0) {
+		if (appendf(buf, bufsz, &off,
+			    "{\"ok\":true,\"digital_socket\":") < 0 ||
+		    appendf_json_string(buf, bufsz, &off, s.digital_socket) < 0 ||
+		    appendf(buf, bufsz, &off, "}\n") < 0)
+			return -1;
+		return 0;
+	}
 	if (strcmp(field, "clients") == 0)
 		return appendf(buf, bufsz, &off,
 			       "{\"ok\":true,\"clients\":%d,\"max_clients\":%d}\n",
@@ -400,8 +434,10 @@ static int build_field_json(const struct rtl_tcp_http_ops *ops,
 	if (strcmp(field, "ports") == 0)
 		return appendf(buf, bufsz, &off,
 			       "{\"ok\":true,\"control_port\":%d,"
-			       "\"readonly_port\":%d,\"http_port\":%d}\n",
-			       s.control_port, s.readonly_port, s.http_port);
+			       "\"readonly_port\":%d,\"http_port\":%d,"
+			       "\"digital_port\":%d}\n",
+			       s.control_port, s.readonly_port, s.http_port,
+			       s.digital_port);
 	if (strcmp(field, "control_port") == 0)
 		return appendf(buf, bufsz, &off,
 			       "{\"ok\":true,\"control_port\":%d}\n",
@@ -1892,47 +1928,10 @@ struct rtl_tcp_http_server *rtl_tcp_http_start_unix(
 		errbuf[0] = '\0';
 #ifndef _WIN32
 	{
-		struct sockaddr_un sun;
-		struct stat st;
-		SOCKET sock;
+		SOCKET sock = rtl_tcp_unix_listen(path, 8, errbuf, errbuf_len);
 
-		if (!path || !*path) {
-			if (errbuf && errbuf_len)
-				snprintf(errbuf, errbuf_len, "empty socket path");
+		if (sock == SOCKET_INVALID)
 			return NULL;
-		}
-		if (strlen(path) >= sizeof(sun.sun_path)) {
-			if (errbuf && errbuf_len)
-				snprintf(errbuf, errbuf_len, "socket path too long");
-			return NULL;
-		}
-		if (lstat(path, &st) == 0) {
-			if (!S_ISSOCK(st.st_mode)) {
-				if (errbuf && errbuf_len)
-					snprintf(errbuf, errbuf_len,
-						 "path exists and is not a socket");
-				return NULL;
-			}
-			unlink(path);
-		}
-		sock = socket(AF_UNIX, SOCK_STREAM, 0);
-		if (sock == SOCKET_INVALID) {
-			if (errbuf && errbuf_len)
-				snprintf(errbuf, errbuf_len, "%s", strerror(errno));
-			return NULL;
-		}
-		memset(&sun, 0, sizeof(sun));
-		sun.sun_family = AF_UNIX;
-		snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", path);
-		if (bind(sock, (struct sockaddr *)&sun, sizeof(sun)) < 0 ||
-		    listen(sock, 8) < 0) {
-			int saved = errno;
-			closesocket(sock);
-			if (errbuf && errbuf_len)
-				snprintf(errbuf, errbuf_len, "%s", strerror(saved));
-			return NULL;
-		}
-		chmod(path, 0660);
 		srv = http_server_launch(sock, ops, exit_flag, 1, path,
 					 errbuf, errbuf_len);
 		if (srv)

@@ -96,7 +96,9 @@ endif()
 # Build utility
 ########################################################################
 add_executable(rtl_sdr rtl_sdr.c)
-add_executable(rtl_tcp rtl_tcp.c rtl_tcp_http.c)
+add_executable(rtl_tcp rtl_tcp.c rtl_tcp_http.c rtl_tcp_unix.c
+    rtl_tcp_digital_proto.c rtl_tcp_digital_dsp.c rtl_tcp_digital_server.c
+    rtl_dsp.c)
 add_executable(rtl_test rtl_test.c)
 add_executable(rtl_fm rtl_fm.c)
 add_executable(rtl_eeprom rtl_eeprom.c)
@@ -178,6 +180,7 @@ target_link_libraries(rtl_list ${RTLSDR_LINK_TARGET} convenience_static
     ${CMAKE_THREAD_LIBS_INIT}
 )
 if(UNIX)
+target_link_libraries(rtl_tcp m)
 target_link_libraries(rtl_fm m)
 target_link_libraries(rtl_adsb m)
 target_link_libraries(rtl_power m)

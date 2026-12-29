@@ -29,9 +29,37 @@ add_executable(test_proto test_proto.c ${STREAM_SRC}/rtl_stream_proto.c)
 add_executable(test_client_c test_client_c.c ${CLIENT_SRC}/c/client.c)
 add_executable(test_client_cpp test_client_cpp.cpp ${CLIENT_SRC}/cpp/client.cpp)
 
-foreach(target test_dsp test_dsp_spectral test_stream test_server)
+add_executable(test_digital_proto test_digital_proto.c
+    ${STREAM_SRC}/rtl_tcp_digital_proto.c
+    ${STREAM_SRC}/rtl_dsp.c)
+add_executable(test_digital_dsp test_digital_dsp.c
+    ${STREAM_SRC}/rtl_tcp_digital_dsp.c
+    ${STREAM_SRC}/rtl_tcp_digital_proto.c
+    ${STREAM_SRC}/rtl_dsp.c)
+if(NOT WIN32)
+    add_executable(test_digital_server test_digital_server.c
+        ${STREAM_SRC}/rtl_tcp_digital_server.c
+        ${STREAM_SRC}/rtl_tcp_digital_dsp.c
+        ${STREAM_SRC}/rtl_tcp_digital_proto.c
+        ${STREAM_SRC}/rtl_tcp_unix.c
+        ${STREAM_SRC}/rtl_dsp.c)
+    add_executable(test_rtl_tcp test_rtl_tcp.c
+        ${STREAM_SRC}/rtl_tcp_http.c
+        ${STREAM_SRC}/rtl_tcp_unix.c
+        ${STREAM_SRC}/rtl_tcp_digital_proto.c
+        ${STREAM_SRC}/rtl_tcp_digital_dsp.c
+        ${STREAM_SRC}/rtl_tcp_digital_server.c
+        ${STREAM_SRC}/rtl_dsp.c)
+endif()
+foreach(target test_dsp test_dsp_spectral test_stream test_server
+        test_digital_proto test_digital_dsp)
     target_link_libraries(${target} PRIVATE Threads::Threads m)
 endforeach()
+if(NOT WIN32)
+    foreach(target test_digital_server test_rtl_tcp)
+        target_link_libraries(${target} PRIVATE Threads::Threads m)
+    endforeach()
+endif()
 
 # Test-only reference; never linked into the production Vulkan executable.
 add_library(fft_reference OBJECT ${STREAM_SRC}/fft/fft_cpu.c)
@@ -71,8 +99,12 @@ foreach(target ${FFT_TEST_TARGETS})
 endforeach()
 target_link_libraries(test_ring PRIVATE Threads::Threads)
 
+set(PROTO_DIGITAL_TEST_TARGETS test_digital_proto test_digital_dsp)
+if(NOT WIN32)
+    list(APPEND PROTO_DIGITAL_TEST_TARGETS test_digital_server test_rtl_tcp)
+endif()
 foreach(target test_dsp test_dsp_spectral test_stream test_ring test_server
-        test_proto test_client_c test_client_cpp)
+        test_proto test_client_c test_client_cpp ${PROTO_DIGITAL_TEST_TARGETS})
     target_include_directories(${target} PRIVATE ${STREAM_SRC})
     set_target_properties(${target} PROPERTIES
         C_STANDARD 11 C_STANDARD_REQUIRED YES

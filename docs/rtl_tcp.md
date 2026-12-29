@@ -36,6 +36,13 @@ fine/coarse tuning, and live upconverter offset editing.*
   initialized and USB capture is running, and `503` if not ready or capture stops.
 - **Unix control socket (`-S`):** optional local socket exposing the same
   HTTP/JSON/health API, independent of the TCP web port (`-w`).
+- **Unix-domain IQ stream (`-U` / `--unix-iq-socket`):** optional local
+  AF_UNIX stream listener speaking the standard RTL-TCP protocol (RTL0 header,
+  unsigned 8-bit I/Q, command bytes), independent of `-S`.
+- **Digital bundle listeners (`--digital-port`, `--digital-socket`):** opt-in
+  versioned, big-endian, length-prefixed 12 kHz real-audio channel server for
+  co-located WebSDR-ng digital decoders (format 0, 1–16 channels per
+  connection). Disabled by default; never changes `-p`, `-r`, or `-S`.
 - **Configuration file (`-C` / `--config`):** key/value options loaded before
   CLI parsing, with CLI options overriding file values.
 - **Docker image:** the release container image includes `rtl_tcp`,
@@ -82,7 +89,7 @@ Open `http://<server-ip>:8090/` for the web page, or point an SDR client at
 | `-g <dB>` | Tuner gain; `0` = automatic gain, non-zero = manual | `0` |
 | `-s <Hz>` | Sample rate | `2048000` |
 | `-b <n>` | Number of USB transfer buffers | library default (15) |
-| `-L <bytes>` | USB transfer buffer length; multiple of 512, max 262144 | `65536` |
+| `-L <bytes>` | USB transfer buffer length and ring slot stride; multiple of 512, max 262144 | `65536` |
 | `-n <slots>` | Ring buffer slots; rounded up to a power of two | `512` |
 | `-d <index\|serial>` | Device index or USB serial | `0` |
 | `-P <ppm>` | Frequency correction in ppm | `0` |
@@ -93,6 +100,10 @@ Open `http://<server-ip>:8090/` for the web page, or point an SDR client at
 | `-c <clients>` | Maximum concurrent IQ clients (1–8) | `8` |
 | `-w <port>` | TCP HTTP JSON/web control port; `0` disables | `8090` |
 | `-S <path>` | Unix-domain control socket serving the same HTTP/JSON/health API | disabled |
+| `-U <path>` | Unix-domain IQ stream socket speaking standard RTL-TCP | disabled |
+| `--unix-iq-socket <path>` | Long alias for `-U` | disabled |
+| `--digital-port <port>` | TCP digital bundle listener; `0` disables | `0` |
+| `--digital-socket <path>` | Unix-domain digital bundle listener | disabled |
 | `-C <file>` | Read `key = value` config file; CLI options override file | — |
 
 `-f`, `-u`, and `-s` accept `k`/`M`/`G` suffixes (`7.1M`, `125M`, `2.048M`).
@@ -100,6 +111,11 @@ Open `http://<server-ip>:8090/` for the web page, or point an SDR client at
 mode `0`, `1`, or `2`. `-K` applies the Linux kernel `rtl2832_sdr.c` init
 sequence after normal setup and restores the requested direct sampling, center
 frequency, digital AGC, and bias-T settings.
+
+The ring slot stride is right-sized to `-L` (default 65536 bytes), so the
+default 512-slot ring allocates 32 MiB instead of 512 × 256 KiB. `-L` is still
+capped at 256 KiB, must be a multiple of 512, and gapped/odd/oversized USB
+callbacks are rejected explicitly rather than silently truncated.
 
 ## Configuration file
 
@@ -114,6 +130,9 @@ port = 1234
 readonly_port = 1235
 http_port = 8090
 control_socket = /run/rtl_tcp/dongle0.sock
+unix_iq_socket = /run/rtl_tcp/dongle0.iq.sock
+digital_port = 0
+digital_socket = /run/rtl_tcp/dongle0.digital.sock
 frequency = 7.1M
 upconverter = 125M
 sample_rate = 2.048M
@@ -123,8 +142,9 @@ ppm = 0
 digital_agc = false
 bias_tee = false
 direct_sampling = 0
+kernel_init = false
 buffers = 32
-transfer_buffer_length = 262144
+transfer_buffer_length = 65536
 ring_slots = 1000
 max_clients = 8
 ```
@@ -149,6 +169,9 @@ Syntax and validation:
 | `readonly_port`, `ro_port` | Read-only IQ port; `0` disables | `1235` |
 | `http_port`, `web_port` | TCP HTTP web/API port; `0` disables | `8090` |
 | `control_socket`, `socket`, `unix_socket` | Unix control socket path (max 107 chars) | disabled |
+| `unix_iq_socket`, `iq_unix_socket`, `stream_socket` | Unix standard RTL-TCP IQ socket path (max 107 chars) | disabled |
+| `digital_port` | TCP digital bundle port; `0` disables | `0` |
+| `digital_socket` | Unix digital bundle socket path (max 107 chars) | disabled |
 | `frequency`, `freq` | Startup center frequency, relative to upconverter | `100000000` |
 | `upconverter`, `upconverter_hz` | Upconverter offset added to all tune requests | `0` |
 | `sample_rate`, `samplerate`, `srate` | Sample rate | `2048000` |
@@ -158,8 +181,9 @@ Syntax and validation:
 | `digital_agc`, `agc` | RTL2832 digital AGC boolean | off |
 | `bias_tee`, `biastee` | Bias-T boolean | off |
 | `direct_sampling`, `direct` | `0` off, `1` I-ADC, `2` Q-ADC, or boolean (`true` = `2`) | `0` |
+| `kernel_init`, `kernel_sdr_init`, `kernel_sdr` | Apply Linux kernel SDR init sequence boolean | off |
 | `buffers`, `num_buffers`, `buf_num` | USB transfer buffers | library default |
-| `transfer_buffer_length`, `xfer_buf_len`, `buf_len` | USB buffer length; multiple of 512 | `65536`, max `262144` |
+| `transfer_buffer_length`, `xfer_buf_len`, `buf_len` | USB buffer length and ring slot stride; multiple of 512 | `65536`, max `262144` |
 | `ring_slots`, `slots` | Ring slots, rounded up to power of two | `512`, max `65536` |
 | `max_clients`, `clients` | Concurrent IQ client limit | `8`, range 1–8 |
 
@@ -233,6 +257,184 @@ curl --unix-socket /run/rtl_tcp/dongle0.sock \
   -H 'Content-Type: application/json' -d '{"value": 7100000}'
 ```
 
+## Unix-domain IQ stream socket
+
+`-U /run/rtl_tcp/dongle0.iq.sock` (or `--unix-iq-socket` and config
+`unix_iq_socket` / aliases `iq_unix_socket`, `stream_socket`) starts an optional
+local AF_UNIX stream listener speaking the same standard RTL-TCP protocol as
+`-p`: RTL0 header, unsigned 8-bit interleaved I/Q bytes, and command bytes
+including tune/sample-rate/gain/etc. It uses the same ring, client table,
+sender/command workers, reaper, overflow behavior, and shutdown path as TCP.
+The `-S` `control_socket` remains HTTP/JSON/health only; the two sockets are
+independent.
+
+Lifecycle and permissions match the Unix control socket:
+
+- The parent directory must already exist (it is not auto-created).
+- An existing socket file is replaced; an existing non-socket path is rejected
+  with an error.
+- The socket is created with mode `0660`; paths longer than 107 bytes fail with
+  a clear error.
+- Clean shutdown unlinks the socket even while a Unix IQ client is connected;
+  sender/command workers are woken, sockets closed, and threads joined before
+  unlink/device close.
+- Unix sockets are unavailable on Windows builds; `--unix-iq-socket` prints a
+  warning and is ignored.
+
+## Digital bundle server
+
+For co-located WebSDR-ng digital decoders, `rtl_tcp` can serve pre-channelized
+12 kHz **real** float32 USB audio instead of a full-band I/Q stream:
+
+```bash
+rtl_tcp -a 127.0.0.1 -f 100M -s 2.4M \
+  --digital-port 1236 --digital-socket /run/rtl_tcp/dongle0.digital.sock
+```
+
+Both listeners are opt-in and disabled by default (`digital_port = 0`,
+`digital_socket` empty). They never alter `-p`, `-r`, or `-S` behavior. The
+optional TCP listener binds on the configured `-a` listen address and the
+configured `digital_port`.
+
+### Format 0 audio and capture requirements
+
+- One connection submits one subscription request for 1–16 channels.
+- Each channel has a unique client `channel_id`, absolute logical RF `freq_hz`
+  (same upconverter semantics as standard tune commands), `output_rate_hz`
+  (must be `12000` for format 0), and requested `bandwidth_hz` (0 defaults to
+  6000; accepted range 6000..9600 Hz).
+- The capture sample rate must be an exact multiple of 24000 Hz with ratio
+  1..4096 (for example 2.4 MHz = 100 × 24 kHz); otherwise the request is
+  rejected with a structured error frame. `2048000` is not compatible.
+- Every request is validated before any channel starts: magic/version,
+  format, bounded count, unique IDs, capture rate, per-channel window fit
+  inside the capture band with margin, and the capture DC guard. The channel
+  window is `[freq_hz, freq_hz + bandwidth]`; expanding it by 200 Hz must not
+  contain the capture center (the WebSDR/mfsk-core DC placement guard). A
+  rejected request receives an ERROR frame and close; channels never partially
+  start.
+- Format 0 output is normalized full-scale float32 (1.0 corresponds to the
+  internal 16-bit full scale) at 12 kHz, dial at 0 Hz, USB passband roughly
+  200..5800 Hz above the dial. It uses the shared capture-center DC notch and
+  a complex DDC to 24 kHz followed by a Kaiser-window USB filter (125 dB
+  stopband design target) and 2:1 decimation. Raw undecimated complex I/Q is
+  not sent for format 0.
+
+### Wire format (`RTLD` version 1)
+
+All headers and numeric fields are **big-endian**. Format 0 data payloads are
+raw big-endian IEEE-754 binary32 samples. Every frame has a 12-byte header:
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 0 | 4 | Magic bytes `RTLD` |
+| 4 | 1 | Version (`1`) |
+| 5 | 1 | Frame type: `1` request, `2` accepted metadata, `3` data, `4` error, `5` end |
+| 6 | 2 | Flags (reserved, 0) |
+| 8 | 4 | Body length in bytes |
+
+Lengths are bounded and rejected before allocation or body reads: request
+frames are at most 12 + 4 + 16×16 bytes, data frames carry at most 4096
+samples per frame (the server emits 480-sample frames), status messages are at
+most 240 bytes, and the protocol-level frame bound is 512 KiB (the capture
+slot copy is bounded by `-L`, max 256 KiB).
+
+**Request (type 1), body length 4 + 16×channel_count:**
+
+| Field | Size |
+|-------|------|
+| format (`0`) | u16 |
+| channel_count (`1..16`) | u16 |
+| reserved (`0`) | u32 |
+| per channel: `channel_id`, `freq_hz`, `output_rate_hz`, `bandwidth_hz` | 4 × u32 = 16 bytes |
+
+**Accepted metadata (type 2), body length 36 + 16×channel_count:**
+format u16, channel_count u16, capture_freq_hz u32 (logical center including
+upconverter semantics), capture_sample_rate u32, capture_epoch u64,
+output_rate_hz u32 (12000), group_delay_capture_samples u64, flags u32 (0), then
+per channel 16 bytes: channel_id u32, freq_hz u32, bandwidth_hz u32, reserved
+u32. `capture_epoch` starts at 1 and increments on every successful retune,
+sample-rate change, or upconverter retune.
+
+**Data (type 3), body length 28 + 4×sample_count:**
+channel_id u32, output_rate_hz u32, sequence u64 (per-channel frame sequence,
+starting at 0), capture_sample_index i64, sample_count u32 (1..480 emitted),
+then `sample_count` big-endian float32 samples. Frame boundaries never shift
+decoder slots; consecutive frames of a channel are contiguous.
+
+`capture_sample_index` is the absolute capture-input complex-sample index of
+the first output sample in the frame after fixed group-delay compensation:
+
+```text
+capture_sample_index =
+    session_first_slot_start_sample
+    + output_samples_before_frame * (capture_rate / 12000)
+    - group_delay_capture_samples
+```
+
+`group_delay_capture_samples` (reported in ACCEPTED) combines the DDC FIR
+delay and the USB FIR delay scaled back to capture samples, so clients can
+align audio to UTC slots/networks without guessing.
+
+**Error (type 4) / End (type 5), body length 4 + message_len:**
+code u16, message_len u16 (≤240), UTF-8 message bytes.
+
+- ERROR codes: `1` malformed, `2` version, `3` format, `4` channel count,
+  `5` duplicate/invalid channel ID, `6` output rate, `7` bandwidth,
+  `8` capture rate incompatible, `9` window out of band/filter margin,
+  `10` capture DC guard, `11` resource failure, `12` request too large.
+- END codes: `1` capture epoch changed (retune/rate change), `2` capture
+  stream gap/ring overflow, `3` slow/disconnected client, `4` server shutting
+  down, `5` protocol, `6` processing failure.
+
+### Continuity, epochs, gaps and bounds
+
+- Capture center, sample rate, and epoch are snapshotted at subscription time.
+  Existing connections are never fed samples from two capture centers: a
+  retune/rate/upconverter change advances the epoch and ends active connections
+  with END `epoch`. New connections start in the new epoch. Two settle USB
+  callbacks after an epoch change are hidden from digital readers while still
+  served to standard I/Q clients.
+- Slow clients have bounded request (5 s) and per-frame send (5 s) deadlines.
+  A slow/failed reader is disconnected with best-effort END `slow` without
+  stalling other digital clients or the USB callback. Ring overflow or
+  rejected odd/oversized USB callbacks produce END `gap` rather than silently
+  shifted audio.
+- Each connection copies one input slot from the ring into a private buffer and
+  shares that copy across all of its subscribed channels (no full-band copy per
+  channel); DSP/socket I/O never runs under the ring lock. Per-connection
+  buffers, 16-channel cap, 8-connection cap, and per-frame sizes are bounded.
+- A ring callback copies/publishes under a short metadata lock; asset extraction
+  and FIR/DSP work run on per-connection worker threads. Worker shutdown wakes
+  waiters, shuts down sockets, joins threads, closes listeners, and unlinks Unix
+  socket paths.
+
+## Hardware-free tests
+
+The CMake test suite (`tests/CMakeLists.txt`) includes deterministic,
+hardware-free coverage for the new paths:
+
+- `test_digital_proto`: `RTLD/1` request/accepted/data/error/end encode/decode
+  round trips, big-endian headers and float payloads, partial headers,
+  magic/version/count/length/oversized rejection, and duplicate/DC/rate/band
+  placement validation.
+- `test_digital_dsp`: synthetic 12 kHz real-output tone passband and gain,
+  below-dial image and out-of-band/alias rejection, edge/transition behavior,
+  arbitrary chunk continuity, and multi-channel isolation.
+- `test_digital_server`: fragmented request handling over AF_UNIX, accepted
+  metadata, contiguous sequence/capture-index frames, TCP and Unix listeners,
+  retune epoch END, gap END, invalid/oversized request errors, slow-reader
+  disconnect while a healthy reader continues, and socket cleanup.
+- `test_rtl_tcp`: Unix IQ socket lifecycle (non-socket rejection, stale socket
+  replacement, mode `0660`, path-too-long, cleanup), RTL0 header/IQ/command
+  exchange over AF_UNIX using the real rtl_tcp client engine with stubbed
+  hardware, ring slot stride/odd/oversized callback handling, and clean stop
+  with a connected Unix IQ client.
+
+These are synthetic correctness tests; they are not real-dongle throughput
+measurements. Linux ASan/UBSan and TSan runs cover the new tests in addition to
+the standard CMake/ctest suite.
+
 ## Web control page
 
 The built-in page is served at `/` or `/index.html` when `-w` is enabled:
@@ -278,7 +480,8 @@ responses have `"ok": true`; errors have `"ok": false` and `"error"`.
 
 Read-only fields can be fetched individually as `/api/<field>` or through
 `/api/settings`: `actual_frequency`, `device_index`, `serial`,
-`listen_address`, `clients`, `max_clients`, `control_port`, `readonly_port`,
+`listen_address`, `kernel_init`, `unix_iq_socket`, `digital_port`,
+`digital_socket`, `clients`, `max_clients`, `control_port`, `readonly_port`,
 `http_port`, `tuner_type`, `gains`.
 
 ### Settings fields
@@ -298,6 +501,10 @@ Read-only fields can be fetched individually as `/api/<field>` or through
 | `direct_sampling` | integer | `0` off, `1` I-ADC, `2` Q-ADC | yes | yes |
 | `ppm` | integer | Frequency correction in ppm | yes | yes |
 | `bias_tee` | boolean | `true`/`false` (`0`/`1`, `"on"`/`"off"`) | yes | yes |
+| `kernel_init` | boolean | Configured startup kernel SDR init sequence | yes | no |
+| `unix_iq_socket` | string | Unix RTL-TCP IQ socket path (empty = disabled) | yes | no |
+| `digital_port` | integer | Digital bundle TCP port (`0` = disabled) | yes | no |
+| `digital_socket` | string | Unix digital bundle socket path (empty = disabled) | yes | no |
 | `clients` | integer | Connected rtl_tcp I/Q clients | yes | no |
 | `max_clients` | integer | Configured client limit | yes | no |
 | `control_port` | integer | Control + IQ port | yes | no |
@@ -503,5 +710,12 @@ old distributions with a Docker-capable kernel and USB passthrough.
   [`docs/rtl_tcp_sentinel.md`](rtl_tcp_sentinel.md) to supervise one child per
   dongle with one web control, health aggregation, save/reload, and per-child
   Unix control sockets.
-- **Security:** `rtl_tcp` has no TLS or authentication. Bind to `127.0.0.1` or
-  expose only on a trusted/protected network.
+- **Security:** `rtl_tcp` has no TLS or authentication on TCP listeners. Bind
+  IQ/HTTP/digital TCP listeners to `127.0.0.1` or expose only on a
+  trusted/protected network. Unix-domain sockets (`-S`, `-U`,
+  `--digital-socket`) are local-only and created with mode `0660`; restrict
+  directory access accordingly.
+- **Digital server compatibility:** format 0 requires a capture rate that is an
+  exact multiple of 24 kHz (e.g. `-s 2.4M`); `2.048M` is rejected with a
+  structured protocol error. CPU cost scales with subscribed channels; tests
+  are synthetic correctness tests, not measured real-time capacity claims.

@@ -27,6 +27,10 @@ struct rtl_tcp_settings {
 	int direct_sampling;  /* 0 = off, 1 = I input, 2 = Q input */
 	int ppm;
 	int bias_tee;         /* 0 = off, 1 = on */
+	int kernel_init;      /* startup kernel SDR init sequence enabled */
+	char unix_iq_socket[108]; /* Unix RTL-TCP IQ listener path or empty */
+	int digital_port;     /* TCP digital bundle port (0 = disabled) */
+	char digital_socket[108]; /* Unix digital bundle listener path or empty */
 	int clients;          /* currently connected IQ stream clients */
 	int max_clients;      /* configured client limit */
 	int control_port;     /* configured control + IQ port */

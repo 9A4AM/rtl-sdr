@@ -136,12 +136,20 @@ configuration-file reference, examples, and Docker guidance.
 | `-c <clients>` | Maximum concurrent clients (1–8) | `8` |
 | `-w <port>` | HTTP JSON/web control port; `0` disables | `8090` |
 | `-S <path>` | Optional Unix-domain socket serving the same JSON/health API | disabled |
+| `-U <path>` | Optional Unix-domain socket speaking standard RTL-TCP IQ protocol (`--unix-iq-socket`) | disabled |
+| `--digital-port <port>` | Optional TCP digital bundle listener (12 kHz float32 audio, format 0) | `0` (disabled) |
+| `--digital-socket <path>` | Optional Unix-domain digital bundle listener | disabled |
 | `-C <file>` | Read options from a key=value config file; CLI options override it | — |
 
 Example command matching the recommended production configuration:
 
 ```bash
 rtl_tcp -L 262144 -a 0.0.0.0 -p 1234 -b32 -n 1000 -g 0 -d 0 -P 999 -c 8 -D 2
+
+The opt-in `-U` Unix IQ socket and `--digital-port` / `--digital-socket`
+digital bundle listeners are documented with their `RTLD/1` wire format,
+DSP contract, gap/epoch handling, and limits in
+[`docs/rtl_tcp.md`](docs/rtl_tcp.md).
 ```
 
 ### Configuration file
