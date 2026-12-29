@@ -414,6 +414,9 @@ code u16, message_len u16 (≤240), UTF-8 message bytes.
 The CMake test suite (`tests/CMakeLists.txt`) includes deterministic,
 hardware-free coverage for the new paths:
 
+- `test_simd`: scalar/SSE2/AVX/AVX2+FMA dispatcher validation, forced-level
+  kernel comparisons against the scalar reference, unavailable-level rejection,
+  and cross-level DDC/USB spectral tests in the existing DSP test binaries.
 - `test_digital_proto`: `RTLD/1` request/accepted/data/error/end encode/decode
   round trips, big-endian headers and float payloads, partial headers,
   magic/version/count/length/oversized rejection, and duplicate/DC/rate/band
@@ -434,6 +437,24 @@ hardware-free coverage for the new paths:
 These are synthetic correctness tests; they are not real-dongle throughput
 measurements. Linux ASan/UBSan and TSan runs cover the new tests in addition to
 the standard CMake/ctest suite.
+
+## SIMD dispatch
+
+The DDC FIR and USB real-audio FIR kernels use runtime-dispatched SIMD with
+four internal levels:
+
+- `scalar`: portable C fallback for any architecture or old x86 CPU.
+- `sse2`: x86 SSE2 4-float path (baseline x86-64; covers no-AVX CPUs).
+- `avx`: x86 AVX 8-float path without FMA (Sandy/Ivy Bridge era).
+- `avx2+fma`: AVX2+FMA 8-float fused path (Haswell and newer).
+
+Selection checks CPUID and OSXSAVE/XCR0 (so YMM state is actually enabled by
+the OS), defaults to the highest available supported level, and falls back one
+level at a time. Non-x86 builds use the scalar path. Set
+`RTL_SDR_SIMD=scalar|sse2|avx|avx2` to force an available level for testing or
+diagnostics; unavailable requests are ignored. The filtered output remains
+licensed under the same format/protocol contracts and is verified across all
+available levels by the hardware-free tests above.
 
 ## Web control page
 

@@ -17,11 +17,12 @@ set(STREAM_TEST_SOURCES
     ${STREAM_SRC}/rtl_stream_proto.c
     ${STREAM_SRC}/rtl_ring.c
     ${STREAM_SRC}/rtl_dsp.c
+    ${STREAM_SRC}/rtl_simd.c
     ${STREAM_SRC}/fft/fft_cpu.c)
 
-add_executable(test_dsp test_dsp.c ${STREAM_SRC}/rtl_dsp.c)
+add_executable(test_dsp test_dsp.c ${STREAM_SRC}/rtl_dsp.c ${STREAM_SRC}/rtl_simd.c)
 # This white-box test includes rtl_dsp.c with allocation hooks.
-add_executable(test_dsp_spectral test_dsp_spectral.c)
+add_executable(test_dsp_spectral test_dsp_spectral.c ${STREAM_SRC}/rtl_simd.c)
 add_executable(test_stream test_stream.c ${STREAM_TEST_SOURCES})
 add_executable(test_ring test_ring.c ${STREAM_SRC}/rtl_ring.c)
 add_executable(test_server test_server.c ${STREAM_TEST_SOURCES})
@@ -29,30 +30,35 @@ add_executable(test_proto test_proto.c ${STREAM_SRC}/rtl_stream_proto.c)
 add_executable(test_client_c test_client_c.c ${CLIENT_SRC}/c/client.c)
 add_executable(test_client_cpp test_client_cpp.cpp ${CLIENT_SRC}/cpp/client.cpp)
 
+add_executable(test_simd test_simd.c ${STREAM_SRC}/rtl_simd.c)
 add_executable(test_digital_proto test_digital_proto.c
     ${STREAM_SRC}/rtl_tcp_digital_proto.c
-    ${STREAM_SRC}/rtl_dsp.c)
+    ${STREAM_SRC}/rtl_dsp.c
+    ${STREAM_SRC}/rtl_simd.c)
 add_executable(test_digital_dsp test_digital_dsp.c
     ${STREAM_SRC}/rtl_tcp_digital_dsp.c
     ${STREAM_SRC}/rtl_tcp_digital_proto.c
-    ${STREAM_SRC}/rtl_dsp.c)
+    ${STREAM_SRC}/rtl_dsp.c
+    ${STREAM_SRC}/rtl_simd.c)
 if(NOT WIN32)
     add_executable(test_digital_server test_digital_server.c
         ${STREAM_SRC}/rtl_tcp_digital_server.c
         ${STREAM_SRC}/rtl_tcp_digital_dsp.c
         ${STREAM_SRC}/rtl_tcp_digital_proto.c
         ${STREAM_SRC}/rtl_tcp_unix.c
-        ${STREAM_SRC}/rtl_dsp.c)
+        ${STREAM_SRC}/rtl_dsp.c
+        ${STREAM_SRC}/rtl_simd.c)
     add_executable(test_rtl_tcp test_rtl_tcp.c
         ${STREAM_SRC}/rtl_tcp_http.c
         ${STREAM_SRC}/rtl_tcp_unix.c
         ${STREAM_SRC}/rtl_tcp_digital_proto.c
         ${STREAM_SRC}/rtl_tcp_digital_dsp.c
         ${STREAM_SRC}/rtl_tcp_digital_server.c
-        ${STREAM_SRC}/rtl_dsp.c)
+        ${STREAM_SRC}/rtl_dsp.c
+        ${STREAM_SRC}/rtl_simd.c)
 endif()
 foreach(target test_dsp test_dsp_spectral test_stream test_server
-        test_digital_proto test_digital_dsp)
+        test_simd test_digital_proto test_digital_dsp)
     target_link_libraries(${target} PRIVATE Threads::Threads m)
 endforeach()
 if(NOT WIN32)
@@ -99,7 +105,7 @@ foreach(target ${FFT_TEST_TARGETS})
 endforeach()
 target_link_libraries(test_ring PRIVATE Threads::Threads)
 
-set(PROTO_DIGITAL_TEST_TARGETS test_digital_proto test_digital_dsp)
+set(PROTO_DIGITAL_TEST_TARGETS test_simd test_digital_proto test_digital_dsp)
 if(NOT WIN32)
     list(APPEND PROTO_DIGITAL_TEST_TARGETS test_digital_server test_rtl_tcp)
 endif()

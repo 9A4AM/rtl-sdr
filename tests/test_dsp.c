@@ -1,4 +1,5 @@
 #include "rtl_dsp.h"
+#include "rtl_simd.h"
 #include "check.h"
 #include <math.h>
 #include <pthread.h>
@@ -269,5 +270,17 @@ int main(void)
 	test_partition(2, 0);
 	test_partition(16, 0);
 	test_partition(128, 0);
+	for (int level = RTL_SIMD_SCALAR;
+	     level <= RTL_SIMD_AVX2_FMA; level++) {
+		if (!rtlsdr_simd_level_available(level))
+			continue;
+		CHECK(rtlsdr_simd_force_level(level) == 0);
+		test_bytes();
+		test_fractional_filter();
+		test_full_slot();
+		test_partition(11, 0);
+		test_partition(128, 0);
+	}
+	CHECK(rtlsdr_simd_force_level(-1) == 0);
 	return 0;
 }

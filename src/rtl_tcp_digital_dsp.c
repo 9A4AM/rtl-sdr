@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "rtl_dsp.h"
+#include "rtl_simd.h"
 #include "rtl_tcp_digital_dsp.h"
 #include "rtl_tcp_digital_proto.h"
 
@@ -27,6 +28,7 @@ struct rtl_tcp_digital_channel_dsp {
 	float *coeffs;
 	float *delay_i;
 	float *delay_q;
+	rtlsdr_simd_fir_real_fn fir_fn;
 };
 
 static double bessel_i0(double x)
@@ -97,8 +99,10 @@ static int design_usb_filter(float **coeffs_out, int *taps_out)
 		free(tmp);
 		return -1;
 	}
+	/* Store reversed so the contiguous oldest-to-newest delay segment can
+	 * be multiplied directly by coeffs[0..taps-1]. */
 	for (i = 0; i < n; i++)
-		coeffs[i] = (float)(tmp[i] / sum);
+		coeffs[n - 1 - i] = (float)(tmp[i] / sum);
 	free(tmp);
 	*coeffs_out = coeffs;
 	*taps_out = n;
@@ -133,10 +137,11 @@ struct rtl_tcp_digital_channel_dsp *rtl_tcp_digital_channel_dsp_create(
 	buf_size = next_pow2_int(dsp->usb_taps);
 	dsp->usb_buf_size = buf_size;
 	dsp->usb_mask = buf_size - 1;
-	dsp->delay_i = (float *)calloc((size_t)buf_size, sizeof(float));
-	dsp->delay_q = (float *)calloc((size_t)buf_size, sizeof(float));
+	dsp->delay_i = (float *)calloc((size_t)buf_size * 2, sizeof(float));
+	dsp->delay_q = (float *)calloc((size_t)buf_size * 2, sizeof(float));
 	if (!dsp->delay_i || !dsp->delay_q)
 		goto fail;
+	dsp->fir_fn = rtlsdr_simd_fir_real_for(rtlsdr_simd_active_level());
 	return dsp;
 
 fail:
@@ -181,8 +186,11 @@ int rtl_tcp_digital_channel_dsp_process(
 		float in_i = (float)scratch[i * 2];
 		float in_q = (float)scratch[i * 2 + 1];
 
+		/* Mirrored delay lines keep the full FIR window contiguous. */
 		dsp->delay_i[wp] = in_i;
+		dsp->delay_i[wp + dsp->usb_buf_size] = in_i;
 		dsp->delay_q[wp] = in_q;
+		dsp->delay_q[wp + dsp->usb_buf_size] = in_q;
 		dsp->usb_wp = (wp + 1) & dsp->usb_mask;
 		if (++dsp->decim_count < 2)
 			continue;
@@ -190,34 +198,23 @@ int rtl_tcp_digital_channel_dsp_process(
 		if (out_idx >= output_capacity)
 			return -1;
 		{
-			double sum_i = 0.0, sum_q = 0.0;
-			int center = dsp->usb_wp;
-			int mask = dsp->usb_mask;
-			int j;
+			int start = (int)(((unsigned)dsp->usb_wp -
+				(unsigned)dsp->usb_taps) &
+				(unsigned)dsp->usb_mask);
 			float real;
-			uint32_t quadrant;
+			uint32_t quadrant =
+				(dsp->nco_phase >> 30) & 3u;
 
-			for (j = 0; j < dsp->usb_taps; j++) {
-				int idx = (center - 1 - j) & mask;
-				float c = dsp->coeffs[j];
-				sum_i += (double)c * dsp->delay_i[idx];
-				sum_q += (double)c * dsp->delay_q[idx];
-			}
-			/* Shift +3000 Hz at 12 kHz is exactly one quarter cycle. */
-			quadrant = (dsp->nco_phase >> 30) & 3u;
-			switch (quadrant) {
-			case 0:
-				real = (float)sum_i;
-				break;
-			case 1:
-				real = (float)-sum_q;
-				break;
-			case 2:
-				real = (float)-sum_i;
-				break;
-			default:
-				real = (float)sum_q;
-				break;
+			/* Shift +3000 Hz at 12 kHz is exactly one quarter cycle;
+			 * each output only needs I (even) or Q (odd). */
+			if (quadrant == 0 || quadrant == 2) {
+				float sum = dsp->fir_fn(dsp->coeffs,
+					dsp->delay_i + start, dsp->usb_taps);
+				real = quadrant == 0 ? sum : -sum;
+			} else {
+				float sum = dsp->fir_fn(dsp->coeffs,
+					dsp->delay_q + start, dsp->usb_taps);
+				real = quadrant == 1 ? -sum : sum;
 			}
 			dsp->nco_phase += 0x40000000u;
 			output[out_idx++] = real * (1.0f / 32768.0f);

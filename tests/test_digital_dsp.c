@@ -1,5 +1,6 @@
 #include "rtl_tcp_digital_dsp.h"
 #include "rtl_tcp_digital_proto.h"
+#include "rtl_simd.h"
 #include "check.h"
 #include <math.h>
 #include <stdlib.h>
@@ -257,8 +258,15 @@ static void test_validation(void)
 int main(void)
 {
 	test_validation();
-	test_passband_and_rejection();
-	test_chunk_continuity();
-	test_multichannel_isolation();
+	for (int level = RTL_SIMD_SCALAR;
+	     level <= RTL_SIMD_AVX2_FMA; level++) {
+		if (!rtlsdr_simd_level_available(level))
+			continue;
+		CHECK(rtlsdr_simd_force_level(level) == 0);
+		test_passband_and_rejection();
+		test_chunk_continuity();
+		test_multichannel_isolation();
+	}
+	CHECK(rtlsdr_simd_force_level(-1) == 0);
 	return 0;
 }

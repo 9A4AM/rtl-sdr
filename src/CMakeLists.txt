@@ -98,7 +98,7 @@ endif()
 add_executable(rtl_sdr rtl_sdr.c)
 add_executable(rtl_tcp rtl_tcp.c rtl_tcp_http.c rtl_tcp_unix.c
     rtl_tcp_digital_proto.c rtl_tcp_digital_dsp.c rtl_tcp_digital_server.c
-    rtl_dsp.c)
+    rtl_dsp.c rtl_simd.c)
 add_executable(rtl_test rtl_test.c)
 add_executable(rtl_fm rtl_fm.c)
 add_executable(rtl_eeprom rtl_eeprom.c)
@@ -116,6 +116,7 @@ if(NOT WIN32)
         rtl_stream_server.c
         rtl_stream_proto.c
         rtl_dsp.c
+        rtl_simd.c
         rtl_ring.c
     )
 

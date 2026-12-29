@@ -4,6 +4,7 @@
 #include <pthread.h>
 
 #include "rtl_dsp.h"
+#include "rtl_simd.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -51,6 +52,7 @@ struct dsp_stage {
 	int      decimation;
 	int      counter;
 	int      wp;
+	rtlsdr_simd_fir_complex_fn fir_fn;
 };
 
 struct rtlsdr_dsp {
@@ -121,21 +123,20 @@ static inline int stage_run(struct dsp_stage *st,
 			    float in_i, float in_q,
 			    float *out_i, float *out_q)
 {
-	st->delay_i[st->wp] = in_i;
-	st->delay_q[st->wp] = in_q;
-	st->wp = (st->wp + 1) & st->buf_mask;
+	int wp = st->wp;
+
+	/* Keep a mirrored copy so a full FIR window is always contiguous. */
+	st->delay_i[wp] = in_i;
+	st->delay_i[wp + st->buf_size] = in_i;
+	st->delay_q[wp] = in_q;
+	st->delay_q[wp + st->buf_size] = in_q;
+	st->wp = (wp + 1) & st->buf_mask;
 	if (++st->counter >= st->decimation) {
-		float sum_i = 0.0f, sum_q = 0.0f;
-		int wp = st->wp;
-		int mask = st->buf_mask;
+		int start = (int)(((unsigned)st->wp -
+			(unsigned)st->num_taps) & (unsigned)st->buf_mask);
 		st->counter = 0;
-		for (int j = 0; j < st->num_taps; j++) {
-			int idx = (wp - 1 - j) & mask;
-			sum_i += st->coeffs[j] * st->delay_i[idx];
-			sum_q += st->coeffs[j] * st->delay_q[idx];
-		}
-		*out_i = sum_i;
-		*out_q = sum_q;
+		st->fir_fn(st->coeffs, st->delay_i + start, st->delay_q + start,
+			   st->num_taps, out_i, out_q);
 		return 1;
 	}
 	return 0;
@@ -149,20 +150,12 @@ static inline int stage_run(struct dsp_stage *st,
 static inline void stage_fir(const struct dsp_stage *st,
 			     float *out_i, float *out_q)
 {
-	float sum_i = 0.0f, sum_q = 0.0f;
-	int wp   = st->wp;
-	int mask = st->buf_mask;
-	const float *c = st->coeffs;
-	const float *di = st->delay_i;
-	const float *dq = st->delay_q;
-
-	for (int j = 0; j < st->num_taps; j++) {
-		int idx = (wp - 1 - j) & mask;
-		sum_i += c[j] * di[idx];
-		sum_q += c[j] * dq[idx];
-	}
-	*out_i = sum_i;
-	*out_q = sum_q;
+	/* Coefficients are symmetric: reading oldest-to-newest with the same
+	 * coefficient order is equivalent to newest-to-oldest convolution. */
+	int start = (int)(((unsigned)st->wp -
+		(unsigned)st->num_taps) & (unsigned)st->buf_mask);
+	st->fir_fn(st->coeffs, st->delay_i + start, st->delay_q + start,
+		   st->num_taps, out_i, out_q);
 }
 
 /* Scale filtered ADC counts before saturation, preserving fractional output. */
@@ -212,9 +205,11 @@ static inline int16_t sat16(float v)
 				dsp->dc_y_q * _sin);                          \
 			float _mq = (float)(dsp->dc_y_q * _cos -              \
 				dsp->dc_y_i * _sin);                          \
-			/* Write to delay line */                             \
+			/* Write to delay line (mirrored for contiguous SIMD FIR) */ \
 			s1->delay_i[s1->wp] = _mi;                            \
+			s1->delay_i[s1->wp + s1->buf_size] = _mi;             \
 			s1->delay_q[s1->wp] = _mq;                            \
+			s1->delay_q[s1->wp + s1->buf_size] = _mq;             \
 			s1->wp = (s1->wp + 1) & s1->buf_mask;                 \
 		}                                                             \
 	} while (0)
@@ -382,7 +377,7 @@ static int next_pow2(int n)
 }
 
 static int stage_init(struct dsp_stage *st, int decimation,
-		      int num_taps, double cutoff)
+		      int num_taps, double cutoff, int simd_level)
 {
 	int buf_size = next_pow2(num_taps);
 
@@ -392,10 +387,11 @@ static int stage_init(struct dsp_stage *st, int decimation,
 	st->buf_mask   = buf_size - 1;
 	st->counter    = 0;
 	st->wp         = 0;
+	st->fir_fn     = rtlsdr_simd_fir_complex_for(simd_level);
 
 	st->coeffs  = (float *)calloc(num_taps, sizeof(float));
-	st->delay_i = (float *)calloc(buf_size, sizeof(float));
-	st->delay_q = (float *)calloc(buf_size, sizeof(float));
+	st->delay_i = (float *)calloc((size_t)buf_size * 2, sizeof(float));
+	st->delay_q = (float *)calloc((size_t)buf_size * 2, sizeof(float));
 	if (!st->coeffs || !st->delay_i || !st->delay_q)
 		return -1;
 
@@ -515,6 +511,7 @@ struct rtlsdr_dsp *rtlsdr_dsp_create(uint64_t input_rate,
 	struct dsp_plan plan;
 	struct rtlsdr_dsp *dsp;
 	int64_t phase_inc;
+	int simd_level;
 
 	if (make_plan(input_rate, output_rate, bandwidth, freq_offset, &plan) < 0)
 		return NULL;
@@ -538,9 +535,10 @@ struct rtlsdr_dsp *rtlsdr_dsp_create(uint64_t input_rate,
 	dsp->phase = 0;
 
 	dsp->num_stages = plan.num_stages;
+	simd_level = rtlsdr_simd_active_level();
 	for (int i = 0; i < plan.num_stages; i++) {
 		if (stage_init(&dsp->stages[i], plan.factors[i], plan.taps[i],
-			plan.cutoffs[i]) < 0)
+			plan.cutoffs[i], simd_level) < 0)
 			goto fail;
 	}
 
@@ -600,8 +598,8 @@ void rtlsdr_dsp_reset(struct rtlsdr_dsp *dsp)
 
 	for (int i = 0; i < dsp->num_stages; i++) {
 		struct dsp_stage *st = &dsp->stages[i];
-		memset(st->delay_i, 0, st->buf_size * sizeof(float));
-		memset(st->delay_q, 0, st->buf_size * sizeof(float));
+		memset(st->delay_i, 0, (size_t)st->buf_size * 2 * sizeof(float));
+		memset(st->delay_q, 0, (size_t)st->buf_size * 2 * sizeof(float));
 		st->wp = 0;
 		st->counter = 0;
 	}
