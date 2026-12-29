@@ -522,7 +522,8 @@ struct rtlsdr_dsp *rtlsdr_dsp_create(uint64_t input_rate,
 
 	dsp->num_stages = plan.num_stages;
 	simd_level = rtlsdr_simd_active_level();
-	dsp->stage1_fn = (simd_level == RTL_SIMD_AVX2_FMA) ?
+	dsp->stage1_fn = (simd_level == RTL_SIMD_AVX2_FMA ||
+			  simd_level == RTL_SIMD_NEON) ?
 		rtlsdr_simd_stage1_for(simd_level) : NULL;
 	for (int i = 0; i < plan.num_stages; i++) {
 		if (stage_init(&dsp->stages[i], plan.factors[i], plan.taps[i],

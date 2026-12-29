@@ -447,12 +447,17 @@ runtime-dispatched SIMD with four internal levels:
 - `sse2`: x86 SSE2 4-float path (baseline x86-64; covers no-AVX CPUs).
 - `avx`: x86 AVX 8-float path without FMA (Sandy/Ivy Bridge era).
 - `avx2+fma`: AVX2+FMA 8-float fused path (Haswell and newer).
+- `neon`: ARM NEON/ASIMD 4-float path (ARM64/Apple Silicon baseline; 32-bit
+  ARM builds compile the NEON translation unit separately and require Linux
+  `HWCAP_NEON` at runtime).
 
-Selection checks CPUID and OSXSAVE/XCR0 (so YMM state is actually enabled by
-the OS), defaults to the highest available supported level, and falls back one
-level at a time. Non-x86 builds use the scalar path. Set
-`RTL_SDR_SIMD=scalar|sse2|avx|avx2` to force an available level for testing or
-diagnostics; unavailable requests are ignored. The filtered output remains
+x86 selection checks CPUID and OSXSAVE/XCR0 (so YMM state is actually enabled
+by the OS), defaults to the highest available supported level, and falls back
+one level at a time. ARM64 selects NEON/ASIMD directly; NEON-enabled ARMv7
+checks `HWCAP_NEON` and falls back to scalar on CPUs without NEON. Other
+architectures use the scalar path. Set
+`RTL_SDR_SIMD=scalar|sse2|avx|avx2|neon` to force an available level for
+testing or diagnostics; unavailable requests are ignored. The filtered output remains
 licensed under the same format/protocol contracts and is verified across all
 available levels by the hardware-free tests above.
 

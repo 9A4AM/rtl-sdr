@@ -16,7 +16,9 @@ enum rtlsdr_simd_level {
 	RTL_SIMD_SCALAR = 0,
 	RTL_SIMD_SSE2 = 1,
 	RTL_SIMD_AVX = 2,
-	RTL_SIMD_AVX2_FMA = 3
+	RTL_SIMD_AVX2_FMA = 3,
+	RTL_SIMD_NEON = 4,
+	RTL_SIMD_MAX_LEVEL = RTL_SIMD_NEON
 };
 
 typedef float (*rtlsdr_simd_fir_real_fn)(const float *coeffs,

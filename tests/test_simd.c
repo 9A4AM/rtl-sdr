@@ -130,6 +130,7 @@ static void test_dispatch_api(void)
 	CHECK(strcmp(rtlsdr_simd_level_name(RTL_SIMD_AVX), "avx") == 0);
 	CHECK(strcmp(rtlsdr_simd_level_name(RTL_SIMD_AVX2_FMA),
 		     "avx2+fma") == 0);
+	CHECK(strcmp(rtlsdr_simd_level_name(RTL_SIMD_NEON), "neon") == 0);
 	CHECK(rtlsdr_simd_level_name(99) != NULL);
 	CHECK(rtlsdr_simd_force_level(99) < 0);
 	CHECK(rtlsdr_simd_fir_real_for(99) ==
@@ -138,7 +139,7 @@ static void test_dispatch_api(void)
 	      rtlsdr_simd_fir_complex_for(RTL_SIMD_SCALAR));
 
 	for (int level = RTL_SIMD_SCALAR;
-	     level <= RTL_SIMD_AVX2_FMA; level++) {
+	     level <= RTL_SIMD_MAX_LEVEL; level++) {
 		if (rtlsdr_simd_level_available(level)) {
 			test_kernels_at_level(level);
 			compare_stage1(level);
@@ -149,7 +150,7 @@ static void test_dispatch_api(void)
 	CHECK(rtlsdr_simd_force_level(-1) == 0);
 	auto_level = rtlsdr_simd_active_level();
 	CHECK(auto_level >= RTL_SIMD_SCALAR &&
-	      auto_level <= RTL_SIMD_AVX2_FMA);
+	      auto_level <= RTL_SIMD_MAX_LEVEL);
 	CHECK(rtlsdr_simd_level_available(auto_level));
 }
 

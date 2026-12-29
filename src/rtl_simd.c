@@ -20,6 +20,31 @@
 #define RTL_SIMD_X86 0
 #endif
 
+#if defined(__aarch64__) || defined(__ARM_NEON) || defined(__ARM_NEON__) || \
+	defined(RTL_SIMD_HAVE_NEON_OBJECT)
+#define RTL_SIMD_COMPILE_NEON 1
+#else
+#define RTL_SIMD_COMPILE_NEON 0
+#endif
+
+#if defined(__linux__) && defined(__arm__) && RTL_SIMD_COMPILE_NEON
+#include <sys/auxv.h>
+#define RTL_SIMD_HAVE_GETAUXVAL 1
+#else
+#define RTL_SIMD_HAVE_GETAUXVAL 0
+#endif
+
+#if RTL_SIMD_COMPILE_NEON
+void rtlsdr_simd_stage1_neon(struct rtlsdr_simd_stage1_state *state,
+	const uint8_t *input, int count, const float *nco_table,
+	float *delay_i, float *delay_q, int *wp_ptr, int buf_size, int mask);
+float rtlsdr_simd_fir_real_neon(const float *coeffs,
+	const float *input, int taps);
+void rtlsdr_simd_fir_complex_neon(const float *coeffs,
+	const float *input_i, const float *input_q, int taps,
+	float *out_i, float *out_q);
+#endif
+
 #if RTL_SIMD_X86
 #if defined(__GNUC__) || defined(__clang__)
 #define RTL_SIMD_TARGET_SSE2 __attribute__((target("sse2")))
@@ -563,6 +588,18 @@ int rtlsdr_simd_level_available(int level)
 #else
 		return 0;
 #endif
+	case RTL_SIMD_NEON:
+#if RTL_SIMD_COMPILE_NEON
+#if defined(__aarch64__) || defined(__ARM_NEON) || defined(__ARM_NEON__)
+		return 1;
+#elif RTL_SIMD_HAVE_GETAUXVAL
+		return (getauxval(AT_HWCAP) & (1ul << 12)) != 0;
+#else
+		return 0;
+#endif
+#else
+		return 0;
+#endif
 	default:
 		return 0;
 	}
@@ -570,6 +607,10 @@ int rtlsdr_simd_level_available(int level)
 
 static int detect_best_level(void)
 {
+#if RTL_SIMD_COMPILE_NEON
+	if (rtlsdr_simd_level_available(RTL_SIMD_NEON))
+		return RTL_SIMD_NEON;
+#endif
 #if RTL_SIMD_COMPILE_AVX2
 	if (rtlsdr_simd_level_available(RTL_SIMD_AVX2_FMA))
 		return RTL_SIMD_AVX2_FMA;
@@ -610,6 +651,8 @@ static int parse_level_name(const char *s)
 	if (simd_name_equal(s, "avx2") || simd_name_equal(s, "avx2+fma") ||
 	    simd_name_equal(s, "avx2_fma"))
 		return RTL_SIMD_AVX2_FMA;
+	if (simd_name_equal(s, "neon") || simd_name_equal(s, "asimd"))
+		return RTL_SIMD_NEON;
 	return -1;
 }
 
@@ -642,7 +685,7 @@ int rtlsdr_simd_force_level(int level)
 		atomic_store(&simd_selected_level, detect_best_level());
 		return 0;
 	}
-	if (level > RTL_SIMD_AVX2_FMA ||
+	if (level > RTL_SIMD_MAX_LEVEL ||
 	    !rtlsdr_simd_level_available(level))
 		return -1;
 	atomic_store(&simd_selected_level, level);
@@ -660,6 +703,8 @@ const char *rtlsdr_simd_level_name(int level)
 		return "avx";
 	case RTL_SIMD_AVX2_FMA:
 		return "avx2+fma";
+	case RTL_SIMD_NEON:
+		return "neon";
 	default:
 		return "unknown";
 	}
@@ -679,6 +724,10 @@ rtlsdr_simd_fir_real_fn rtlsdr_simd_fir_real_for(int level)
 #if RTL_SIMD_COMPILE_AVX2
 	case RTL_SIMD_AVX2_FMA:
 		return fir_real_avx2;
+#endif
+#if RTL_SIMD_COMPILE_NEON
+	case RTL_SIMD_NEON:
+		return rtlsdr_simd_fir_real_neon;
 #endif
 	default:
 		return fir_real_scalar;
@@ -700,6 +749,10 @@ rtlsdr_simd_fir_complex_fn rtlsdr_simd_fir_complex_for(int level)
 	case RTL_SIMD_AVX2_FMA:
 		return fir_complex_avx2;
 #endif
+#if RTL_SIMD_COMPILE_NEON
+	case RTL_SIMD_NEON:
+		return rtlsdr_simd_fir_complex_neon;
+#endif
 	default:
 		return fir_complex_scalar;
 	}
@@ -719,6 +772,10 @@ rtlsdr_simd_stage1_fn rtlsdr_simd_stage1_for(int level)
 #if RTL_SIMD_COMPILE_AVX2
 	case RTL_SIMD_AVX2_FMA:
 		return stage1_avx2;
+#endif
+#if RTL_SIMD_COMPILE_NEON
+	case RTL_SIMD_NEON:
+		return rtlsdr_simd_stage1_neon;
 #endif
 	default:
 		return stage1_scalar;

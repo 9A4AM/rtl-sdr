@@ -43,6 +43,12 @@ include(GNUInstallDirs)
 include(GenerateExportHeader)
 include(CMakePackageConfigHelpers)
 
+# 32-bit ARM builds compile NEON kernels in a separate translation unit with
+# -mfpu=neon; the runtime dispatcher checks HWCAP_NEON before using them.
+if(NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv[0-9]+)")
+    add_definitions(-DRTL_SIMD_HAVE_NEON_OBJECT=1)
+endif()
+
 # Set the version information here
 set(VERSION_INFO_MAJOR_VERSION 2) # increment major on api compatibility changes
 set(VERSION_INFO_MINOR_VERSION 0) # increment minor on feature-level changes

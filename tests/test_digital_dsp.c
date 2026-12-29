@@ -259,7 +259,7 @@ int main(void)
 {
 	test_validation();
 	for (int level = RTL_SIMD_SCALAR;
-	     level <= RTL_SIMD_AVX2_FMA; level++) {
+	     level <= RTL_SIMD_MAX_LEVEL; level++) {
 		if (!rtlsdr_simd_level_available(level))
 			continue;
 		CHECK(rtlsdr_simd_force_level(level) == 0);

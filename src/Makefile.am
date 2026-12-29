@@ -19,7 +19,7 @@ rtl_sdr_LDADD        = librtlsdr.la
 
 rtl_tcp_SOURCES      = rtl_tcp.c rtl_tcp_http.c rtl_tcp_unix.c \
                        rtl_tcp_digital_proto.c rtl_tcp_digital_dsp.c \
-                       rtl_tcp_digital_server.c rtl_dsp.c rtl_simd.c \
+                       rtl_tcp_digital_server.c rtl_dsp.c rtl_simd.c rtl_simd_neon.c \
                        convenience/convenience.c
 rtl_tcp_LDADD        = librtlsdr.la $(LIBM)
 

@@ -8,6 +8,10 @@ find_package(Threads REQUIRED)
 enable_language(CXX)
 set(STREAM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 set(CLIENT_SRC ${CMAKE_CURRENT_SOURCE_DIR}/../stream_client)
+if(NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv[0-9]+)")
+    add_definitions(-DRTL_SIMD_HAVE_NEON_OBJECT=1)
+    set_source_files_properties(${STREAM_SRC}/rtl_simd_neon.c PROPERTIES COMPILE_OPTIONS "-mfpu=neon")
+endif()
 option(TEST_VKFFT "Build and run Vulkan GPU tests (requires a working GPU)" OFF)
 if(TEST_VKFFT)
     include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/Modules/RTLStreamVkFFT.cmake)
@@ -18,11 +22,12 @@ set(STREAM_TEST_SOURCES
     ${STREAM_SRC}/rtl_ring.c
     ${STREAM_SRC}/rtl_dsp.c
     ${STREAM_SRC}/rtl_simd.c
+    ${STREAM_SRC}/rtl_simd_neon.c
     ${STREAM_SRC}/fft/fft_cpu.c)
 
-add_executable(test_dsp test_dsp.c ${STREAM_SRC}/rtl_dsp.c ${STREAM_SRC}/rtl_simd.c)
+add_executable(test_dsp test_dsp.c ${STREAM_SRC}/rtl_dsp.c ${STREAM_SRC}/rtl_simd.c ${STREAM_SRC}/rtl_simd_neon.c)
 # This white-box test includes rtl_dsp.c with allocation hooks.
-add_executable(test_dsp_spectral test_dsp_spectral.c ${STREAM_SRC}/rtl_simd.c)
+add_executable(test_dsp_spectral test_dsp_spectral.c ${STREAM_SRC}/rtl_simd.c ${STREAM_SRC}/rtl_simd_neon.c)
 add_executable(test_stream test_stream.c ${STREAM_TEST_SOURCES})
 add_executable(test_ring test_ring.c ${STREAM_SRC}/rtl_ring.c)
 add_executable(test_server test_server.c ${STREAM_TEST_SOURCES})
@@ -30,16 +35,16 @@ add_executable(test_proto test_proto.c ${STREAM_SRC}/rtl_stream_proto.c)
 add_executable(test_client_c test_client_c.c ${CLIENT_SRC}/c/client.c)
 add_executable(test_client_cpp test_client_cpp.cpp ${CLIENT_SRC}/cpp/client.cpp)
 
-add_executable(test_simd test_simd.c ${STREAM_SRC}/rtl_simd.c)
+add_executable(test_simd test_simd.c ${STREAM_SRC}/rtl_simd.c ${STREAM_SRC}/rtl_simd_neon.c)
 add_executable(test_digital_proto test_digital_proto.c
     ${STREAM_SRC}/rtl_tcp_digital_proto.c
     ${STREAM_SRC}/rtl_dsp.c
-    ${STREAM_SRC}/rtl_simd.c)
+    ${STREAM_SRC}/rtl_simd.c ${STREAM_SRC}/rtl_simd_neon.c)
 add_executable(test_digital_dsp test_digital_dsp.c
     ${STREAM_SRC}/rtl_tcp_digital_dsp.c
     ${STREAM_SRC}/rtl_tcp_digital_proto.c
     ${STREAM_SRC}/rtl_dsp.c
-    ${STREAM_SRC}/rtl_simd.c)
+    ${STREAM_SRC}/rtl_simd.c ${STREAM_SRC}/rtl_simd_neon.c)
 if(NOT WIN32)
     add_executable(test_digital_server test_digital_server.c
         ${STREAM_SRC}/rtl_tcp_digital_server.c
@@ -47,7 +52,7 @@ if(NOT WIN32)
         ${STREAM_SRC}/rtl_tcp_digital_proto.c
         ${STREAM_SRC}/rtl_tcp_unix.c
         ${STREAM_SRC}/rtl_dsp.c
-        ${STREAM_SRC}/rtl_simd.c)
+        ${STREAM_SRC}/rtl_simd.c ${STREAM_SRC}/rtl_simd_neon.c)
     add_executable(test_rtl_tcp test_rtl_tcp.c
         ${STREAM_SRC}/rtl_tcp_http.c
         ${STREAM_SRC}/rtl_tcp_unix.c
@@ -55,7 +60,7 @@ if(NOT WIN32)
         ${STREAM_SRC}/rtl_tcp_digital_dsp.c
         ${STREAM_SRC}/rtl_tcp_digital_server.c
         ${STREAM_SRC}/rtl_dsp.c
-        ${STREAM_SRC}/rtl_simd.c)
+        ${STREAM_SRC}/rtl_simd.c ${STREAM_SRC}/rtl_simd_neon.c)
 endif()
 foreach(target test_dsp test_dsp_spectral test_stream test_server
         test_simd test_digital_proto test_digital_dsp)

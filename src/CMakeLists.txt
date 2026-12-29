@@ -96,9 +96,13 @@ endif()
 # Build utility
 ########################################################################
 add_executable(rtl_sdr rtl_sdr.c)
+if(NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv[0-9]+)")
+    set_source_files_properties(rtl_simd_neon.c PROPERTIES COMPILE_OPTIONS "-mfpu=neon")
+endif()
+
 add_executable(rtl_tcp rtl_tcp.c rtl_tcp_http.c rtl_tcp_unix.c
     rtl_tcp_digital_proto.c rtl_tcp_digital_dsp.c rtl_tcp_digital_server.c
-    rtl_dsp.c rtl_simd.c)
+    rtl_dsp.c rtl_simd.c rtl_simd_neon.c)
 add_executable(rtl_test rtl_test.c)
 add_executable(rtl_fm rtl_fm.c)
 add_executable(rtl_eeprom rtl_eeprom.c)
@@ -117,6 +121,7 @@ if(NOT WIN32)
         rtl_stream_proto.c
         rtl_dsp.c
         rtl_simd.c
+        rtl_simd_neon.c
         rtl_ring.c
     )
 
