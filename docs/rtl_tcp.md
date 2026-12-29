@@ -389,6 +389,16 @@ code u16, message_len u16 (≤240), UTF-8 message bytes.
 
 ### Continuity, epochs, gaps and bounds
 
+- The USB callback copies each capture buffer once into a bounded pool of
+  immutable reference-counted slots. Standard IQ senders and digital bundle
+  readers acquire/lease slots and send or process them without per-client
+  full-slot copies; the ring lock protects only sequence metadata and slot
+  reference counts, never DSP or socket I/O. If all bounded slots are pinned by
+  slow readers, new callbacks are dropped as an explicit gap.
+- Standard IQ send workers use per-client condition wakeups rather than one
+  global condition broadcast; digital capture waiters use their own wake
+  channel. Slow readers are disconnected/flagged as gaps without stalling
+  other clients or the capture callback.
 - Capture center, sample rate, and epoch are snapshotted at subscription time.
   Existing connections are never fed samples from two capture centers: a
   retune/rate/upconverter change advances the epoch and ends active connections
@@ -431,8 +441,13 @@ hardware-free coverage for the new paths:
 - `test_rtl_tcp`: Unix IQ socket lifecycle (non-socket rejection, stale socket
   replacement, mode `0660`, path-too-long, cleanup), RTL0 header/IQ/command
   exchange over AF_UNIX using the real rtl_tcp client engine with stubbed
-  hardware, ring slot stride/odd/oversized callback handling, and clean stop
-  with a connected Unix IQ client.
+  hardware, ring slot stride/odd/oversized callback handling, immutable
+  ref-counted slot retention/pool-exhaustion behavior, and clean stop with a
+  connected Unix IQ client.
+- `tests/run_arm_qemu.sh`: optional local/CI helper that cross-compiles and
+  runs `test_simd`, `test_dsp`, and `test_digital_dsp` on ARM64/ASIMD and
+  ARMv7 (`-mfpu=neon` NEON TU with baseline scalar dispatcher) under
+  `qemu-aarch64`/`qemu-arm`, including forced `RTL_SDR_SIMD=scalar`.
 
 These are synthetic correctness tests; they are not real-dongle throughput
 measurements. Linux ASan/UBSan and TSan runs cover the new tests in addition to

@@ -27,6 +27,12 @@ struct rtl_tcp_digital_capture_info {
 	uint64_t slot_epoch;
 };
 
+struct rtl_tcp_digital_capture_lease {
+	const uint8_t *data;
+	struct rtl_tcp_digital_capture_info info;
+	uintptr_t token;
+};
+
 enum rtl_tcp_digital_capture_result {
 	RTL_TCP_DIGITAL_CAPTURE_ERROR = -1,
 	RTL_TCP_DIGITAL_CAPTURE_EMPTY = 0,
@@ -46,6 +52,11 @@ struct rtl_tcp_digital_capture_ops {
 	void (*wait)(void *ctx, int timeout_ms);
 	int (*current)(void *ctx, uint64_t epoch);
 	void (*wake)(void *ctx);
+	/* Optional zero-copy immutable-slot lease API; when both are set the
+	 * server uses acquire/release instead of read/copy. */
+	int (*acquire)(void *ctx, struct rtl_tcp_digital_capture_cursor *cursor,
+		struct rtl_tcp_digital_capture_lease *lease);
+	void (*release)(void *ctx, struct rtl_tcp_digital_capture_lease *lease);
 };
 
 struct rtl_tcp_digital_server_config {

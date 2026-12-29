@@ -98,12 +98,14 @@ typedef int socklen_t;
 #define DEFAULT_XFER_BUF_LEN    65536u
 #define SEND_BATCH_MAX_IOV      32
 #define CLIENT_SNDBUF_SIZE      (1024 * 1024)
+#define RING_EXTRA_SLOTS        (DEFAULT_MAX_CLIENTS + RTL_TCP_DIGITAL_MAX_CLIENTS + 4u)
 
 /* ======================================================================
  * Ring buffer (lock-free SPSC between USB callback and send workers)
  * ====================================================================== */
 
 struct ring_slot {
+	int data_slot;         /* immutable pool slot index or -1 */
 	uint32_t len;          /* actual bytes written (0..slot_size) */
 	uint64_t start_sample; /* capture-sample index of the first complex sample */
 	uint64_t epoch;        /* 0 = retune settle slot, otherwise capture epoch */
@@ -111,18 +113,22 @@ struct ring_slot {
 };
 
 struct ring_buffer {
-	unsigned char  *data;          /* contiguous slot_count * slot_size bytes */
-	struct ring_slot *slots;       /* per-slot metadata */
+	unsigned char  *data;          /* bounded immutable pool: max_slots * slot_size */
+	struct ring_slot *slots;       /* per-sequence metadata ring */
 	size_t          slot_size;     /* configured transfer buffer stride */
 	unsigned int    slot_count;    /* power of 2 */
 	unsigned int    slot_mask;     /* slot_count - 1 */
+	unsigned int    max_slots;     /* slot_count + bounded pinned-reader headroom */
+	int            *pool_refs;     /* per-data-slot reader reference counts */
+	int            *free_stack;    /* bounded free data-slot stack */
+	unsigned int    free_count;
 	atomic_uint     write_pos;     /* next slot to write (producer) */
 	uint64_t        capture_samples_total;
 	uint64_t        epoch;
 	atomic_ullong   epoch_published; /* lock-free current-epoch check */
 	uint32_t        settle_skip;
 	uint32_t        gap_count;
-	pthread_mutex_t lock;          /* protects slot copies/metadata, never held across DSP/I/O */
+	pthread_mutex_t lock;          /* protects slot metadata/refcounts, never held across DSP/I/O */
 	/* Per-client read positions are tracked in the client struct */
 };
 
@@ -133,6 +139,7 @@ static int ring_init(struct ring_buffer *rb, unsigned int requested_slots,
 {
 	unsigned int slots = requested_slots ? requested_slots : DEFAULT_RING_SLOT_COUNT;
 	unsigned int power = 1;
+	unsigned int i;
 
 	if (slot_size == 0 || slot_size > RING_SLOT_SIZE ||
 	    (slot_size & 1) || (slot_size % 512) != 0)
@@ -141,27 +148,36 @@ static int ring_init(struct ring_buffer *rb, unsigned int requested_slots,
 		slots = MAX_RING_SLOT_COUNT;
 	while (power < slots)
 		power <<= 1;
+	if (power > MAX_RING_SLOT_COUNT)
+		return -1;
 
 	memset(rb, 0, sizeof(*rb));
 	rb->slot_count = power;
 	rb->slot_mask = power - 1;
+	rb->max_slots = power + RING_EXTRA_SLOTS;
 	rb->slot_size = slot_size;
 	rb->epoch = 1;
 	atomic_init(&rb->epoch_published, 1);
 	if (pthread_mutex_init(&rb->lock, NULL) != 0)
 		return -1;
-	rb->data = (unsigned char *)malloc((size_t)rb->slot_count * rb->slot_size);
-	if (!rb->data) {
-		pthread_mutex_destroy(&rb->lock);
-		return -1;
-	}
+	rb->data = (unsigned char *)malloc((size_t)rb->max_slots * rb->slot_size);
 	rb->slots = (struct ring_slot *)calloc(rb->slot_count, sizeof(struct ring_slot));
-	if (!rb->slots) {
+	rb->pool_refs = (int *)calloc(rb->max_slots, sizeof(int));
+	rb->free_stack = (int *)malloc((size_t)rb->max_slots * sizeof(int));
+	if (!rb->data || !rb->slots || !rb->pool_refs || !rb->free_stack) {
 		pthread_mutex_destroy(&rb->lock);
 		free(rb->data);
-		rb->data = NULL;
+		free(rb->slots);
+		free(rb->pool_refs);
+		free(rb->free_stack);
+		memset(rb, 0, sizeof(*rb));
 		return -1;
 	}
+	for (i = 0; i < rb->slot_count; i++)
+		rb->slots[i].data_slot = -1;
+	for (i = 0; i < rb->max_slots; i++)
+		rb->free_stack[i] = (int)(rb->max_slots - 1 - i);
+	rb->free_count = rb->max_slots;
 	atomic_store(&rb->write_pos, 0);
 	return 0;
 }
@@ -171,36 +187,39 @@ static void ring_destroy(struct ring_buffer *rb)
 	pthread_mutex_destroy(&rb->lock);
 	free(rb->data);
 	free(rb->slots);
-	rb->data = NULL;
-	rb->slots = NULL;
-	rb->slot_size = 0;
-	atomic_store(&rb->write_pos, 0);
+	free(rb->pool_refs);
+	free(rb->free_stack);
+	memset(rb, 0, sizeof(*rb));
 }
 
-/* Returns pointer to slot data for writing. Caller holds rb->lock, fills data,
- * then calls ring_publish_locked. */
-static unsigned char *ring_write_ptr(struct ring_buffer *rb)
+static unsigned char *ring_data_ptr(struct ring_buffer *rb, int data_slot)
 {
-	unsigned int wp = atomic_load_explicit(&rb->write_pos, memory_order_relaxed);
-	return rb->data + (size_t)(wp & rb->slot_mask) * rb->slot_size;
+	return rb->data + (size_t)data_slot * rb->slot_size;
 }
 
-static void ring_publish_locked(struct ring_buffer *rb, uint32_t len)
+static int ring_take_data_slot_locked(struct ring_buffer *rb, int old_slot)
 {
-	unsigned int wp = atomic_load_explicit(&rb->write_pos, memory_order_relaxed);
-	struct ring_slot *slot = &rb->slots[wp & rb->slot_mask];
+	if (old_slot >= 0 && old_slot < (int)rb->max_slots &&
+	    rb->pool_refs[old_slot] == 0)
+		return old_slot;
+	if (rb->free_count == 0)
+		return -1;
+	return rb->free_stack[--rb->free_count];
+}
 
-	slot->len = len;
-	slot->start_sample = rb->capture_samples_total;
-	slot->gap_count = rb->gap_count;
-	if (rb->settle_skip) {
-		slot->epoch = 0;
-		rb->settle_skip--;
-	} else {
-		slot->epoch = rb->epoch;
+static void ring_release_data_slot(struct ring_buffer *rb, int data_slot)
+{
+	if (!rb || !rb->pool_refs || data_slot < 0 ||
+	    data_slot >= (int)rb->max_slots)
+		return;
+	pthread_mutex_lock(&rb->lock);
+	if (rb->pool_refs[data_slot] > 0) {
+		rb->pool_refs[data_slot]--;
+		if (rb->pool_refs[data_slot] == 0 &&
+		    rb->free_count < rb->max_slots)
+			rb->free_stack[rb->free_count++] = data_slot;
 	}
-	rb->capture_samples_total += (uint64_t)(len / 2);
-	atomic_store_explicit(&rb->write_pos, wp + 1, memory_order_release);
+	pthread_mutex_unlock(&rb->lock);
 }
 
 static void ring_mark_gap_locked(struct ring_buffer *rb)
@@ -238,7 +257,9 @@ struct client_state {
 	int           state;          /* enum client_slot_state, guarded by clients_mutex */
 	int           read_only;      /* 1 = stream-only port, ignore commands */
 	int           overflows;      /* dropped buffers counter */
-	unsigned char *send_buf;      /* private slot copy (never borrow ring data) */
+	pthread_mutex_t wake_mutex;
+	pthread_cond_t  wake_cond;
+	int             wake_ready;
 	pthread_t     send_thread;
 	pthread_t     cmd_thread;
 };
@@ -391,11 +412,38 @@ static void capture_epoch_advance(void)
 	ring_advance_epoch();
 }
 
+static void wake_standard_clients(void)
+{
+	int i;
+
+	pthread_mutex_lock(&clients_mutex);
+	for (i = 0; i < max_clients; i++) {
+		struct client_state *cl = &clients[i];
+		if (cl->state == CLIENT_ACTIVE) {
+			pthread_mutex_lock(&cl->wake_mutex);
+			pthread_cond_signal(&cl->wake_cond);
+			pthread_mutex_unlock(&cl->wake_mutex);
+		}
+	}
+	pthread_mutex_unlock(&clients_mutex);
+}
+
+static void wake_capture_waiters(void)
+{
+	pthread_mutex_lock(&data_mutex);
+	pthread_cond_broadcast(&data_cond);
+	pthread_mutex_unlock(&data_mutex);
+	wake_standard_clients();
+}
+
 static void rtlsdr_callback(unsigned char *buf, uint32_t len, void *ctx)
 {
-	(void)ctx;
+	unsigned int wp, idx;
+	struct ring_slot *entry;
+	int old_slot, data_slot;
 	unsigned char *dest;
 
+	(void)ctx;
 	if (do_exit || len == 0)
 		return;
 
@@ -407,24 +455,54 @@ static void rtlsdr_callback(unsigned char *buf, uint32_t len, void *ctx)
 			"USB callback dropped: %s %u bytes (slot stride %zu)\n",
 			(len & 1) ? "odd length" : "oversized", len,
 			ring.slot_size);
-		pthread_mutex_lock(&data_mutex);
-		pthread_cond_broadcast(&data_cond);
-		pthread_mutex_unlock(&data_mutex);
+		wake_capture_waiters();
 		return;
 	}
 
-	/* Copy into a private ring slot; never expose it to readers until
-	 * publication. The lock protects slot copy/metadata only. */
 	pthread_mutex_lock(&ring.lock);
-	dest = ring_write_ptr(&ring);
-	memcpy(dest, buf, len);
-	ring_publish_locked(&ring, len);
+	if (!ring.data) {
+		pthread_mutex_unlock(&ring.lock);
+		return;
+	}
+	wp = atomic_load_explicit(&ring.write_pos, memory_order_relaxed);
+	idx = wp & ring.slot_mask;
+	entry = &ring.slots[idx];
+	old_slot = entry->data_slot;
+	data_slot = ring_take_data_slot_locked(&ring, old_slot);
+	if (data_slot < 0) {
+		/* All bounded slots are pinned by slow readers. */
+		ring_mark_gap_locked(&ring);
+		pthread_mutex_unlock(&ring.lock);
+		fprintf(stderr,
+			"USB callback dropped: all shared ring slots pinned\n");
+		wake_capture_waiters();
+		return;
+	}
+	/* Invalidate the expiring sequence while copying outside the lock.
+	 * No reader can acquire this slot during the copy. */
+	entry->data_slot = -1;
+	entry->len = 0;
 	pthread_mutex_unlock(&ring.lock);
 
-	/* Wake all client send threads */
-	pthread_mutex_lock(&data_mutex);
-	pthread_cond_broadcast(&data_cond);
-	pthread_mutex_unlock(&data_mutex);
+	dest = ring_data_ptr(&ring, data_slot);
+	memcpy(dest, buf, len);
+
+	pthread_mutex_lock(&ring.lock);
+	entry->data_slot = data_slot;
+	entry->len = len;
+	entry->start_sample = ring.capture_samples_total;
+	entry->gap_count = ring.gap_count;
+	if (ring.settle_skip) {
+		entry->epoch = 0;
+		ring.settle_skip--;
+	} else {
+		entry->epoch = ring.epoch;
+	}
+	ring.capture_samples_total += (uint64_t)(len / 2);
+	atomic_store_explicit(&ring.write_pos, wp + 1, memory_order_release);
+	pthread_mutex_unlock(&ring.lock);
+
+	wake_capture_waiters();
 }
 
 /* ======================================================================
@@ -456,9 +534,9 @@ static int wait_socket_writable(SOCKET sock, struct client_state *cl)
 	return -1;
 }
 
-/* Copy each available ring slot under the ring lock into the client's private
- * buffer, then send only from that private buffer. DSP/socket I/O never runs
- * under the ring lock and readers never receive a borrowed ring pointer. */
+/* Acquire an immutable ref-counted ring slot under the ring lock, then send
+ * directly from it without copying while holding the reference. DSP/socket I/O
+ * never runs under the ring lock and readers never use a mutable slot. */
 static int send_ring_slots(struct client_state *cl)
 {
 	while (!do_exit && atomic_load(&cl->active)) {
@@ -468,9 +546,10 @@ static int send_ring_slots(struct client_state *cl)
 		unsigned int send_rp;
 		uint32_t send_len;
 		unsigned int skip_log = 0;
+		int data_slot;
+		const unsigned char *slot_data;
+		int send_result = 0;
 
-		if (!cl->send_buf)
-			return -1;
 		pthread_mutex_lock(&ring.lock);
 		wp = atomic_load_explicit(&ring.write_pos, memory_order_acquire);
 		rp = cl->read_pos;
@@ -486,21 +565,35 @@ static int send_ring_slots(struct client_state *cl)
 			skip_log = skipped;
 		}
 		send_rp = rp;
+		data_slot = -1;
+		slot_len = 0;
+		slot_data = NULL;
 		while (rp != wp) {
+			struct ring_slot *entry;
 			idx = rp & ring.slot_mask;
-			slot_len = ring.slots[idx].len;
+			entry = &ring.slots[idx];
+			slot_len = entry->len;
 			if (slot_len > ring.slot_size) {
 				pthread_mutex_unlock(&ring.lock);
 				return -1;
+			}
+			if (slot_len == 0 || entry->data_slot < 0) {
+				/* Producer is replacing the oldest sequence. */
+				pthread_mutex_unlock(&ring.lock);
+				if (skip_log)
+					fprintf(stderr,
+						"client overflow, skipped %u buffers\n",
+						skip_log);
+				return 0;
 			}
 			if (off >= slot_len) {
 				rp++;
 				off = 0;
 				continue;
 			}
-			memcpy(cl->send_buf,
-			       ring.data + (size_t)idx * ring.slot_size,
-			       slot_len);
+			data_slot = entry->data_slot;
+			ring.pool_refs[data_slot]++;
+			slot_data = ring_data_ptr(&ring, data_slot);
 			send_rp = rp;
 			break;
 		}
@@ -522,23 +615,27 @@ static int send_ring_slots(struct client_state *cl)
 
 		while (send_len > 0) {
 			int sent;
-			if (do_exit || !atomic_load(&cl->active))
-				return 0;
+			if (do_exit || !atomic_load(&cl->active)) {
+				send_result = 0;
+				break;
+			}
 #ifndef _WIN32
 			sent = (int)send(cl->sock,
-				(const char *)cl->send_buf + off,
+				(const char *)slot_data + off,
 				(int)send_len, MSG_DONTWAIT);
 #else
 			sent = send(cl->sock,
-				(const char *)cl->send_buf + off,
+				(const char *)slot_data + off,
 				(int)send_len, 0);
 #endif
 			if (sent < 0) {
 #ifdef _WIN32
 				int werr = WSAGetLastError();
 				if (werr == WSAEWOULDBLOCK) {
-					if (wait_socket_writable(cl->sock, cl) < 0)
-						return -1;
+					if (wait_socket_writable(cl->sock, cl) < 0) {
+						send_result = -1;
+						break;
+					}
 					continue;
 				}
 				if (werr == WSAEINTR)
@@ -547,19 +644,28 @@ static int send_ring_slots(struct client_state *cl)
 				if (errno == EINTR)
 					continue;
 				if (errno == EAGAIN || errno == EWOULDBLOCK) {
-					if (wait_socket_writable(cl->sock, cl) < 0)
-						return -1;
+					if (wait_socket_writable(cl->sock, cl) < 0) {
+						send_result = -1;
+						break;
+					}
 					continue;
 				}
 #endif
-				return -1;
+				send_result = -1;
+				break;
 			}
-			if (sent == 0)
-				return -1;
+			if (sent == 0) {
+				send_result = -1;
+				break;
+			}
 			off += (uint32_t)sent;
 			send_len -= (uint32_t)sent;
-			cl->read_off = off;
 		}
+		ring_release_data_slot(&ring, data_slot);
+		if (send_result < 0)
+			return -1;
+		if (send_len > 0)
+			return 0;
 		cl->read_pos = send_rp + 1;
 		cl->read_off = 0;
 	}
@@ -572,9 +678,6 @@ static void *client_send_worker(void *arg)
 	unsigned int wp;
 
 	while (!do_exit && atomic_load(&cl->active)) {
-		pthread_mutex_lock(&data_mutex);
-
-		/* Wait for new data */
 		wp = atomic_load_explicit(&ring.write_pos, memory_order_acquire);
 		if (wp == cl->read_pos) {
 			struct timespec ts;
@@ -582,9 +685,14 @@ static void *client_send_worker(void *arg)
 			gettimeofday(&tp, NULL);
 			ts.tv_sec = tp.tv_sec + 2;
 			ts.tv_nsec = tp.tv_usec * 1000;
-			pthread_cond_timedwait(&data_cond, &data_mutex, &ts);
+			pthread_mutex_lock(&cl->wake_mutex);
+			while (!do_exit && atomic_load(&cl->active) &&
+			       atomic_load_explicit(&ring.write_pos,
+				   memory_order_acquire) == cl->read_pos)
+				pthread_cond_timedwait(&cl->wake_cond,
+					&cl->wake_mutex, &ts);
+			pthread_mutex_unlock(&cl->wake_mutex);
 		}
-		pthread_mutex_unlock(&data_mutex);
 
 		if (do_exit || !atomic_load(&cl->active))
 			break;
@@ -1037,16 +1145,20 @@ static int digital_capture_snapshot(void *ctx,
 	return 0;
 }
 
-static int digital_capture_read(void *ctx,
+static int digital_capture_acquire(void *ctx,
 	struct rtl_tcp_digital_capture_cursor *cursor,
-	uint8_t *dst, size_t capacity,
-	struct rtl_tcp_digital_capture_info *info)
+	struct rtl_tcp_digital_capture_lease *lease)
 {
 	unsigned int rp, wp, behind;
 
 	(void)ctx;
-	if (!cursor || !dst || !info)
+	if (!cursor || !lease)
 		return RTL_TCP_DIGITAL_CAPTURE_ERROR;
+	lease->data = NULL;
+	lease->token = 0;
+	lease->info.len = 0;
+	lease->info.slot_start_sample = 0;
+	lease->info.slot_epoch = 0;
 	pthread_mutex_lock(&ring.lock);
 	if (!ring.data) {
 		pthread_mutex_unlock(&ring.lock);
@@ -1066,17 +1178,21 @@ static int digital_capture_read(void *ctx,
 	while (rp != wp) {
 		struct ring_slot *slot = &ring.slots[rp & ring.slot_mask];
 
-		if (slot->len == 0 || slot->epoch == 0) {
+		if (slot->len > 0 && slot->data_slot >= 0 &&
+		    slot->epoch == 0) {
 			rp++;
 			cursor->pos = (uint64_t)rp;
 			continue;
+		}
+		if (slot->len == 0 || slot->data_slot < 0) {
+			pthread_mutex_unlock(&ring.lock);
+			return RTL_TCP_DIGITAL_CAPTURE_GAP;
 		}
 		if (slot->epoch != cursor->epoch) {
 			pthread_mutex_unlock(&ring.lock);
 			return RTL_TCP_DIGITAL_CAPTURE_EPOCH;
 		}
-		if ((slot->len & 1) || slot->len > capacity ||
-		    slot->len > ring.slot_size) {
+		if ((slot->len & 1) || slot->len > ring.slot_size) {
 			pthread_mutex_unlock(&ring.lock);
 			return RTL_TCP_DIGITAL_CAPTURE_GAP;
 		}
@@ -1084,18 +1200,60 @@ static int digital_capture_read(void *ctx,
 			pthread_mutex_unlock(&ring.lock);
 			return RTL_TCP_DIGITAL_CAPTURE_GAP;
 		}
-		memcpy(dst, ring.data +
-			(size_t)(rp & ring.slot_mask) * ring.slot_size,
-		       slot->len);
-		info->len = slot->len;
-		info->slot_start_sample = slot->start_sample;
-		info->slot_epoch = slot->epoch;
+		if (slot->data_slot < 0 ||
+		    slot->data_slot >= (int)ring.max_slots) {
+			pthread_mutex_unlock(&ring.lock);
+			return RTL_TCP_DIGITAL_CAPTURE_GAP;
+		}
+		ring.pool_refs[slot->data_slot]++;
+		lease->data = ring_data_ptr(&ring, slot->data_slot);
+		lease->info.len = slot->len;
+		lease->info.slot_start_sample = slot->start_sample;
+		lease->info.slot_epoch = slot->epoch;
+		lease->token = (uintptr_t)slot->data_slot;
 		cursor->pos = (uint64_t)(rp + 1);
 		pthread_mutex_unlock(&ring.lock);
 		return RTL_TCP_DIGITAL_CAPTURE_DATA;
 	}
 	pthread_mutex_unlock(&ring.lock);
 	return RTL_TCP_DIGITAL_CAPTURE_EMPTY;
+}
+
+static void digital_capture_release(void *ctx,
+	struct rtl_tcp_digital_capture_lease *lease)
+{
+	int data_slot;
+
+	(void)ctx;
+	if (!lease || !lease->data)
+		return;
+	data_slot = (int)lease->token;
+	ring_release_data_slot(&ring, data_slot);
+	lease->data = NULL;
+	lease->token = 0;
+}
+
+static int digital_capture_read(void *ctx,
+	struct rtl_tcp_digital_capture_cursor *cursor,
+	uint8_t *dst, size_t capacity,
+	struct rtl_tcp_digital_capture_info *info)
+{
+	struct rtl_tcp_digital_capture_lease lease;
+	int result;
+
+	if (!cursor || !dst || !info)
+		return RTL_TCP_DIGITAL_CAPTURE_ERROR;
+	result = digital_capture_acquire(ctx, cursor, &lease);
+	if (result != RTL_TCP_DIGITAL_CAPTURE_DATA)
+		return result;
+	if (lease.info.len > capacity) {
+		digital_capture_release(ctx, &lease);
+		return RTL_TCP_DIGITAL_CAPTURE_GAP;
+	}
+	memcpy(dst, lease.data, lease.info.len);
+	*info = lease.info;
+	digital_capture_release(ctx, &lease);
+	return RTL_TCP_DIGITAL_CAPTURE_DATA;
 }
 
 static void digital_capture_wait(void *ctx, int timeout_ms)
@@ -1151,7 +1309,9 @@ static const struct rtl_tcp_digital_capture_ops digital_capture_ops = {
 	digital_capture_read,
 	digital_capture_wait,
 	digital_capture_current,
-	digital_capture_wake
+	digital_capture_wake,
+	digital_capture_acquire,
+	digital_capture_release
 };
 
 /* ======================================================================
@@ -1212,14 +1372,15 @@ static int add_client(SOCKET sock, int read_only)
 		return -1;
 	}
 
-	clients[i].send_buf = (unsigned char *)malloc(ring.slot_size);
-	if (!clients[i].send_buf) {
+	if (pthread_mutex_init(&clients[i].wake_mutex, NULL) != 0 ||
+	    pthread_cond_init(&clients[i].wake_cond, NULL) != 0) {
+		pthread_mutex_destroy(&clients[i].wake_mutex);
 		pthread_mutex_unlock(&clients_mutex);
 		closesocket(sock);
-		fprintf(stderr, "out of memory allocating client send buffer\n");
+		fprintf(stderr, "failed to initialize client wakeup\n");
 		return -1;
 	}
-
+	clients[i].wake_ready = 1;
 	clients[i].sock = sock;
 	atomic_store(&clients[i].active, 1);
 	clients[i].state = CLIENT_ACTIVE;
@@ -1236,30 +1397,32 @@ static int add_client(SOCKET sock, int read_only)
 	/* Launch send and command threads for this client */
 	if (pthread_create(&clients[i].send_thread, NULL, client_send_worker, &clients[i]) != 0) {
 		pthread_mutex_lock(&clients_mutex);
-		free(clients[i].send_buf);
-		clients[i].send_buf = NULL;
 		clients[i].state = CLIENT_FREE;
 		clients[i].sock = -1;
 		atomic_store(&clients[i].active, 0);
 		client_count--;
 		pthread_mutex_unlock(&clients_mutex);
+		pthread_cond_destroy(&clients[i].wake_cond);
+		pthread_mutex_destroy(&clients[i].wake_mutex);
+		clients[i].wake_ready = 0;
 		closesocket(sock);
 		fprintf(stderr, "failed to start client send thread\n");
 		return -1;
 	}
 	if (pthread_create(&clients[i].cmd_thread, NULL, client_cmd_worker, &clients[i]) != 0) {
 		atomic_store(&clients[i].active, 0);
-		pthread_mutex_lock(&data_mutex);
-		pthread_cond_broadcast(&data_cond);
-		pthread_mutex_unlock(&data_mutex);
+		pthread_mutex_lock(&clients[i].wake_mutex);
+		pthread_cond_broadcast(&clients[i].wake_cond);
+		pthread_mutex_unlock(&clients[i].wake_mutex);
 		pthread_join(clients[i].send_thread, NULL);
 		pthread_mutex_lock(&clients_mutex);
-		free(clients[i].send_buf);
-		clients[i].send_buf = NULL;
 		clients[i].state = CLIENT_FREE;
 		clients[i].sock = -1;
 		client_count--;
 		pthread_mutex_unlock(&clients_mutex);
+		pthread_cond_destroy(&clients[i].wake_cond);
+		pthread_mutex_destroy(&clients[i].wake_mutex);
+		clients[i].wake_ready = 0;
 		closesocket(sock);
 		fprintf(stderr, "failed to start client command thread\n");
 		return -1;
@@ -1292,17 +1455,18 @@ static void remove_client(int idx)
 	cmd_thread = clients[idx].cmd_thread;
 	pthread_mutex_unlock(&clients_mutex);
 
-	/* Wake the send thread so it can exit */
-	pthread_mutex_lock(&data_mutex);
-	pthread_cond_broadcast(&data_cond);
-	pthread_mutex_unlock(&data_mutex);
+	/* Wake this client's send worker so it can exit. */
+	pthread_mutex_lock(&clients[idx].wake_mutex);
+	pthread_cond_broadcast(&clients[idx].wake_cond);
+	pthread_mutex_unlock(&clients[idx].wake_mutex);
 
 	pthread_join(send_thread, NULL);
 	pthread_join(cmd_thread, NULL);
 
 	closesocket(sock);
-	free(clients[idx].send_buf);
-	clients[idx].send_buf = NULL;
+	pthread_cond_destroy(&clients[idx].wake_cond);
+	pthread_mutex_destroy(&clients[idx].wake_mutex);
+	clients[idx].wake_ready = 0;
 
 	pthread_mutex_lock(&clients_mutex);
 	clients[idx].sock = -1;

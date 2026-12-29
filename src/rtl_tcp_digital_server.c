@@ -390,6 +390,7 @@ static void *digital_client_worker(void *arg)
 	uint8_t *slot_buf = NULL;
 	int16_t *ddc_scratch = NULL;
 	float *gen_buf = NULL;
+	int use_acquire = srv->capture.acquire && srv->capture.release;
 	const size_t chunk_bytes = 16384;
 	const size_t gen_capacity = 16384 / 4 + 4;
 	struct rtl_tcp_digital_accepted accepted;
@@ -454,10 +455,11 @@ static void *digital_client_worker(void *arg)
 		}
 		ctx.channel_count = i + 1;
 	}
-	slot_buf = (uint8_t *)malloc(snap.slot_size);
+	if (!use_acquire)
+		slot_buf = (uint8_t *)malloc(snap.slot_size);
 	ddc_scratch = (int16_t *)malloc(chunk_bytes * sizeof(int16_t));
 	gen_buf = (float *)malloc(gen_capacity * sizeof(float));
-	if (!slot_buf || !ddc_scratch || !gen_buf) {
+	if ((!use_acquire && !slot_buf) || !ddc_scratch || !gen_buf) {
 		send_end_status(srv, slot->sock, RTL_TCP_DIGITAL_FRAME_ERROR,
 			RTL_TCP_DIGITAL_ERR_RESOURCE, "out of memory");
 		goto done;
@@ -494,8 +496,24 @@ static void *digital_client_worker(void *arg)
 	       atomic_load(&slot->active) &&
 	       capture_is_current(srv, ctx.epoch)) {
 		struct rtl_tcp_digital_capture_info info;
-		int cr = srv->capture.read(srv->capture.ctx, &snap.cursor,
-			slot_buf, snap.slot_size, &info);
+		struct rtl_tcp_digital_capture_lease lease;
+		const uint8_t *input_data = slot_buf;
+		int have_lease = 0;
+		int cr;
+
+		memset(&lease, 0, sizeof(lease));
+		if (use_acquire) {
+			cr = srv->capture.acquire(srv->capture.ctx,
+				&snap.cursor, &lease);
+			if (cr == RTL_TCP_DIGITAL_CAPTURE_DATA) {
+				info = lease.info;
+				input_data = lease.data;
+				have_lease = 1;
+			}
+		} else {
+			cr = srv->capture.read(srv->capture.ctx, &snap.cursor,
+				slot_buf, snap.slot_size, &info);
+		}
 
 		if (cr == RTL_TCP_DIGITAL_CAPTURE_EMPTY) {
 			fd_set rfds;
@@ -530,7 +548,10 @@ static void *digital_client_worker(void *arg)
 			result = RTL_TCP_DIGITAL_END_PROCESSING;
 			break;
 		}
-		if ((info.len & 1) || info.len > snap.slot_size) {
+		if ((info.len & 1) || info.len > snap.slot_size ||
+		    !input_data) {
+			if (have_lease)
+				srv->capture.release(srv->capture.ctx, &lease);
 			result = RTL_TCP_DIGITAL_END_GAP;
 			break;
 		}
@@ -559,7 +580,7 @@ static void *digital_client_worker(void *arg)
 					int r;
 					if (rtl_tcp_digital_channel_dsp_process(
 							ch->dsp,
-							slot_buf + off, part,
+							input_data + off, part,
 							ddc_scratch,
 							gen_buf, gen_capacity,
 							&gen_len) < 0) {
@@ -593,8 +614,14 @@ static void *digital_client_worker(void *arg)
 				}
 			}
 		}
+		if (have_lease) {
+			srv->capture.release(srv->capture.ctx, &lease);
+			have_lease = 0;
+		}
 		continue;
 stream_done:
+		if (have_lease)
+			srv->capture.release(srv->capture.ctx, &lease);
 		break;
 	}
 	if (result == RTL_TCP_DIGITAL_END_NONE &&

@@ -372,7 +372,6 @@ static void stage1_avx2(struct rtlsdr_simd_stage1_state *state,
 	__m128 yprev = _mm_shuffle_ps(xy, xy, _MM_SHUFFLE(3, 2, 3, 2));
 	__m128 alpha = _mm_set1_ps(state->dc_alpha);
 	__m128 bias = _mm_set1_ps(127.5f);
-	__m128i zero = _mm_setzero_si128();
 	uint32_t phase = state->phase;
 	int wp = *wp_ptr;
 	int i;
@@ -386,8 +385,7 @@ static void stage1_avx2(struct rtlsdr_simd_stage1_state *state,
 		uint32_t idx;
 		float c, s, mi, mq;
 
-		v = _mm_unpacklo_epi8(v, zero);
-		v = _mm_unpacklo_epi16(v, zero);
+		v = _mm_cvtepu8_epi32(v);
 		riq = _mm_sub_ps(_mm_cvtepi32_ps(v), bias);
 		ynew = _mm_fmadd_ps(alpha, yprev, _mm_sub_ps(riq, xprev));
 		xprev = riq;

@@ -28,8 +28,8 @@ void rtlsdr_simd_stage1_neon(struct rtlsdr_simd_stage1_state *state,
 		uint32_t idx;
 		float c, s, mi, mq;
 
-		riq = vset_lane_f32((float)input[i * 2] - 127.5f,
-			vset_lane_f32((float)input[i * 2 + 1] - 127.5f,
+		riq = vset_lane_f32((float)input[i * 2 + 1] - 127.5f,
+			vset_lane_f32((float)input[i * 2] - 127.5f,
 				vdup_n_f32(0.0f), 0), 1);
 		ynew = RTL_NEON_FMA2(vsub_f32(riq, xprev), alpha, yprev);
 		xprev = riq;

@@ -421,6 +421,92 @@ static void test_unix_iq_exchange(const char *dir)
 	do_exit = 0;
 }
 
+static void test_ring_shared_slots(void)
+{
+	struct rtl_tcp_digital_capture_snapshot snap;
+	struct rtl_tcp_digital_capture_cursor cursor;
+	struct rtl_tcp_digital_capture_lease lease;
+	struct rtl_tcp_digital_capture_lease leases[96];
+	unsigned char payload_a[512], payload_b[512];
+	int lease_count = 0;
+	int i, j;
+
+	for (i = 0; i < DEFAULT_MAX_CLIENTS; i++) {
+		clients[i].sock = -1;
+		atomic_store(&clients[i].active, 0);
+		clients[i].state = CLIENT_FREE;
+	}
+	max_clients = DEFAULT_MAX_CLIENTS;
+	client_count = 0;
+	pthread_mutex_init(&data_mutex, NULL);
+	pthread_cond_init(&data_cond, NULL);
+	CHECK(ring_init(&ring, 4, 512) == 0);
+	dev = (rtlsdr_dev_t *)1;
+	stub_center = 100000000;
+	stub_sample_rate = 2400000;
+	for (i = 0; i < (int)sizeof(payload_a); i++) {
+		payload_a[i] = (unsigned char)(i ^ 0xa5);
+		payload_b[i] = (unsigned char)(i ^ 0x5a);
+	}
+	CHECK(digital_capture_snapshot(NULL, &snap) == 0);
+	cursor = snap.cursor;
+
+	rtlsdr_callback(payload_a, sizeof(payload_a), NULL);
+	CHECK(digital_capture_acquire(NULL, &cursor, &lease) ==
+	      RTL_TCP_DIGITAL_CAPTURE_DATA);
+	CHECK(lease.info.len == sizeof(payload_a));
+	CHECK(memcmp(lease.data, payload_a, sizeof(payload_a)) == 0);
+
+	/* Wrap the logical ring while the old slot is pinned by a reader. */
+	for (i = 0; i < 12; i++)
+		rtlsdr_callback(payload_b, sizeof(payload_b), NULL);
+	CHECK(memcmp(lease.data, payload_a, sizeof(payload_a)) == 0);
+	digital_capture_release(NULL, &lease);
+	/* The old cursor is now outside the retained window. */
+	CHECK(digital_capture_acquire(NULL, &cursor, &lease) ==
+	      RTL_TCP_DIGITAL_CAPTURE_GAP);
+
+	/* Exhaust the bounded pool by pinning every retained slot. */
+	ring_destroy(&ring);
+	CHECK(ring_init(&ring, 4, 512) == 0);
+	CHECK(digital_capture_snapshot(NULL, &snap) == 0);
+	cursor = snap.cursor;
+	{
+		int gap_before = (int)ring.gap_count;
+		for (j = 0; j < 10 && (int)ring.gap_count == gap_before; j++) {
+			for (i = 0; i < 4; i++)
+				rtlsdr_callback(payload_b,
+					sizeof(payload_b), NULL);
+			for (i = 0; i < 4 && lease_count < 96; i++) {
+				int r = digital_capture_acquire(NULL, &cursor,
+					&lease);
+				if (r == RTL_TCP_DIGITAL_CAPTURE_DATA)
+					leases[lease_count++] = lease;
+				else if (r == RTL_TCP_DIGITAL_CAPTURE_GAP)
+					break;
+				else
+					break;
+			}
+		}
+		CHECK((int)ring.gap_count > gap_before);
+		CHECK(lease_count > 0);
+	}
+	for (i = 0; i < lease_count; i++)
+		digital_capture_release(NULL, &leases[i]);
+	/* After readers release slots, capture works again. */
+	CHECK(digital_capture_snapshot(NULL, &snap) == 0);
+	cursor = snap.cursor;
+	rtlsdr_callback(payload_a, sizeof(payload_a), NULL);
+	CHECK(digital_capture_acquire(NULL, &cursor, &lease) ==
+	      RTL_TCP_DIGITAL_CAPTURE_DATA);
+	CHECK(memcmp(lease.data, payload_a, sizeof(payload_a)) == 0);
+	digital_capture_release(NULL, &lease);
+
+	ring_destroy(&ring);
+	pthread_mutex_destroy(&data_mutex);
+	pthread_cond_destroy(&data_cond);
+}
+
 int main(void)
 {
 	char dir[] = "/tmp/rtl_tcp_iq_test.XXXXXX";
@@ -429,6 +515,7 @@ int main(void)
 	CHECK(mkdtemp(dir) != NULL);
 	test_unix_lifecycle(dir);
 	test_unix_iq_exchange(dir);
+	test_ring_shared_slots();
 	CHECK(stat(dir, &st) == 0);
 	rmdir(dir);
 	return 0;
