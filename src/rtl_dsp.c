@@ -61,13 +61,8 @@ struct rtlsdr_dsp {
 	uint64_t bandwidth;
 	int64_t  freq_offset;
 
-	uint32_t phase;      /* NCO phase accumulator, wraps at 2^32 */
-	uint32_t phase_inc;  /* NCO phase increment per input sample */
-
-	/* Capture-center highpass, independent of NCO and FIR history. */
-	double   dc_alpha;
-	double   dc_x_i, dc_x_q;
-	double   dc_y_i, dc_y_q;
+	struct rtlsdr_simd_stage1_state s1_state;
+	rtlsdr_simd_stage1_fn stage1_fn;
 
 	int      num_stages;
 	struct dsp_stage stages[MAX_STAGES];
@@ -166,54 +161,6 @@ static inline int16_t sat16(float v)
 	return (int16_t)v;
 }
 
-/*
- * STAGE-1 HOT LOOP MACRO
- * ----------------------
- * Processes one decimation block of R1 input samples in a single pass:
- *   1. Capture-center DC IIR blocker + NCO mix — fused, one loop
- *   2. Write mixed sample into stage-1 delay line (no FIR output yet)
- * After the R1-sample inner loop, one FIR call produces the stage-1 output.
- *
- * This eliminates the per-sample decimation counter check from the hot path.
- * The DC blocker is folded in at zero extra loop overhead.
- *
- * Variables required in scope:
- *   dsp       — struct rtlsdr_dsp *
- *   s1        — struct dsp_stage * for stage 0
- *   input     — const uint8_t * (interleaved unsigned I/Q bytes)
- *   in_idx    — size_t  (advanced by 2*R1 per invocation)
- *   R1        — int decimation of stage 1
- */
-#define STAGE1_BLOCK(R1)                                                      \
-	do {                                                                  \
-		for (int _k = 0; _k < (R1); _k++) {                          \
-			float _cos = nco_cos(dsp->phase);                     \
-			float _sin = nco_sin(dsp->phase);                     \
-			double _ri = (double)input[in_idx] - 127.5;           \
-			double _rq = (double)input[in_idx + 1] - 127.5;       \
-			in_idx += 2;                                          \
-			dsp->phase += dsp->phase_inc;                         \
-			dsp->dc_y_i = _ri - dsp->dc_x_i +                     \
-				dsp->dc_alpha * dsp->dc_y_i;                  \
-			dsp->dc_y_q = _rq - dsp->dc_x_q +                     \
-				dsp->dc_alpha * dsp->dc_y_q;                  \
-			dsp->dc_x_i = _ri;                                   \
-			dsp->dc_x_q = _rq;                                   \
-			/* Complex multiply: (ri + j*rq) * (cos - j*sin)     \
-			 * = (ri*cos + rq*sin) + j*(rq*cos - ri*sin)  */     \
-			float _mi = (float)(dsp->dc_y_i * _cos +              \
-				dsp->dc_y_q * _sin);                          \
-			float _mq = (float)(dsp->dc_y_q * _cos -              \
-				dsp->dc_y_i * _sin);                          \
-			/* Write to delay line (mirrored for contiguous SIMD FIR) */ \
-			s1->delay_i[s1->wp] = _mi;                            \
-			s1->delay_i[s1->wp + s1->buf_size] = _mi;             \
-			s1->delay_q[s1->wp] = _mq;                            \
-			s1->delay_q[s1->wp + s1->buf_size] = _mq;             \
-			s1->wp = (s1->wp + 1) & s1->buf_mask;                 \
-		}                                                             \
-	} while (0)
-
 /* Keep the fused full-block loop, carrying partial blocks across calls. */
 static inline int stage1_next(struct rtlsdr_dsp *dsp,
 			      const uint8_t *input, size_t input_len,
@@ -228,8 +175,44 @@ static inline int stage1_next(struct rtlsdr_dsp *dsp,
 		return 0;
 	if (available < (size_t)count)
 		count = (int)available;
-	STAGE1_BLOCK(count);
-	*input_idx = in_idx;
+	if (dsp->stage1_fn) {
+		dsp->stage1_fn(&dsp->s1_state, input + in_idx, count,
+			       nco_table, s1->delay_i, s1->delay_q,
+			       &s1->wp, s1->buf_size, s1->buf_mask);
+		*input_idx = in_idx + (size_t)count * 2;
+	} else {
+		int wp = s1->wp;
+		int l;
+
+		for (l = 0; l < count; l++) {
+			float ri = (float)input[in_idx] - 127.5f;
+			float rq = (float)input[in_idx + 1] - 127.5f;
+			uint32_t idx = dsp->s1_state.phase >> 16;
+			float c = nco_table[idx];
+			float s = nco_table[(idx - NCO_SIZE / 4) & NCO_MASK];
+			float mi, mq;
+
+			in_idx += 2;
+			dsp->s1_state.phase += dsp->s1_state.phase_inc;
+			dsp->s1_state.dc_y_i = ri - dsp->s1_state.dc_x_i +
+				dsp->s1_state.dc_alpha * dsp->s1_state.dc_y_i;
+			dsp->s1_state.dc_y_q = rq - dsp->s1_state.dc_x_q +
+				dsp->s1_state.dc_alpha * dsp->s1_state.dc_y_q;
+			dsp->s1_state.dc_x_i = ri;
+			dsp->s1_state.dc_x_q = rq;
+			mi = dsp->s1_state.dc_y_i * c +
+				dsp->s1_state.dc_y_q * s;
+			mq = dsp->s1_state.dc_y_q * c -
+				dsp->s1_state.dc_y_i * s;
+			s1->delay_i[wp] = mi;
+			s1->delay_i[wp + s1->buf_size] = mi;
+			s1->delay_q[wp] = mq;
+			s1->delay_q[wp + s1->buf_size] = mq;
+			wp = (wp + 1) & s1->buf_mask;
+		}
+		s1->wp = wp;
+		*input_idx = in_idx;
+	}
 	s1->counter += count;
 	if (s1->counter != s1->decimation)
 		return 0;
@@ -526,16 +509,21 @@ struct rtlsdr_dsp *rtlsdr_dsp_create(uint64_t input_rate,
 	dsp->output_rate = output_rate;
 	dsp->bandwidth   = plan.bandwidth;
 	dsp->freq_offset = freq_offset;
-	dsp->dc_alpha = exp(-2.0 * M_PI * 10.0 / (double)input_rate);
+	dsp->s1_state.dc_alpha =
+		(float)exp(-2.0 * M_PI * 10.0 / (double)input_rate);
+	dsp->s1_state.dc_x_i = dsp->s1_state.dc_x_q = 0.0f;
+	dsp->s1_state.dc_y_i = dsp->s1_state.dc_y_q = 0.0f;
 
 	/* Validation bounds this to +/-2^31; round signed, then wrap as integer. */
 	phase_inc = (int64_t)round((double)freq_offset / (double)input_rate *
 		4294967296.0);
-	dsp->phase_inc = (uint32_t)phase_inc;
-	dsp->phase = 0;
+	dsp->s1_state.phase_inc = (uint32_t)phase_inc;
+	dsp->s1_state.phase = 0;
 
 	dsp->num_stages = plan.num_stages;
 	simd_level = rtlsdr_simd_active_level();
+	dsp->stage1_fn = (simd_level == RTL_SIMD_AVX2_FMA) ?
+		rtlsdr_simd_stage1_for(simd_level) : NULL;
 	for (int i = 0; i < plan.num_stages; i++) {
 		if (stage_init(&dsp->stages[i], plan.factors[i], plan.taps[i],
 			plan.cutoffs[i], simd_level) < 0)
@@ -592,9 +580,9 @@ void rtlsdr_dsp_reset(struct rtlsdr_dsp *dsp)
 	if (!dsp)
 		return;
 
-	dsp->phase = 0;
-	dsp->dc_x_i = dsp->dc_x_q = 0.0;
-	dsp->dc_y_i = dsp->dc_y_q = 0.0;
+	dsp->s1_state.phase = 0;
+	dsp->s1_state.dc_x_i = dsp->s1_state.dc_x_q = 0.0f;
+	dsp->s1_state.dc_y_i = dsp->s1_state.dc_y_q = 0.0f;
 
 	for (int i = 0; i < dsp->num_stages; i++) {
 		struct dsp_stage *st = &dsp->stages[i];

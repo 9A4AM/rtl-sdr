@@ -119,6 +119,7 @@ struct ring_buffer {
 	atomic_uint     write_pos;     /* next slot to write (producer) */
 	uint64_t        capture_samples_total;
 	uint64_t        epoch;
+	atomic_ullong   epoch_published; /* lock-free current-epoch check */
 	uint32_t        settle_skip;
 	uint32_t        gap_count;
 	pthread_mutex_t lock;          /* protects slot copies/metadata, never held across DSP/I/O */
@@ -146,6 +147,7 @@ static int ring_init(struct ring_buffer *rb, unsigned int requested_slots,
 	rb->slot_mask = power - 1;
 	rb->slot_size = slot_size;
 	rb->epoch = 1;
+	atomic_init(&rb->epoch_published, 1);
 	if (pthread_mutex_init(&rb->lock, NULL) != 0)
 		return -1;
 	rb->data = (unsigned char *)malloc((size_t)rb->slot_count * rb->slot_size);
@@ -212,6 +214,7 @@ static void ring_advance_epoch(void)
 		return;
 	pthread_mutex_lock(&ring.lock);
 	ring.epoch++;
+	atomic_store(&ring.epoch_published, ring.epoch);
 	/* Drop two settle callbacks from digital views after a retune. */
 	ring.settle_skip = 2;
 	pthread_mutex_unlock(&ring.lock);
@@ -1130,13 +1133,8 @@ static void digital_capture_wait(void *ctx, int timeout_ms)
 
 static int digital_capture_current(void *ctx, uint64_t epoch)
 {
-	uint64_t current;
-
 	(void)ctx;
-	pthread_mutex_lock(&ring.lock);
-	current = ring.epoch;
-	pthread_mutex_unlock(&ring.lock);
-	return current == epoch;
+	return atomic_load(&ring.epoch_published) == epoch;
 }
 
 static void digital_capture_wake(void *ctx)

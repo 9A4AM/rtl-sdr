@@ -440,8 +440,8 @@ the standard CMake/ctest suite.
 
 ## SIMD dispatch
 
-The DDC FIR and USB real-audio FIR kernels use runtime-dispatched SIMD with
-four internal levels:
+The DDC FIR, USB real-audio FIR, and AVX2+FMA stage-1 mixing kernels use
+runtime-dispatched SIMD with four internal levels:
 
 - `scalar`: portable C fallback for any architecture or old x86 CPU.
 - `sse2`: x86 SSE2 4-float path (baseline x86-64; covers no-AVX CPUs).

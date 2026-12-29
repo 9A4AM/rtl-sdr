@@ -548,15 +548,15 @@ static void *digital_client_worker(void *arg)
 					part--;
 				if (!part)
 					break;
+				if (!capture_is_current(srv, ctx.epoch)) {
+					result = RTL_TCP_DIGITAL_END_EPOCH;
+					goto stream_done;
+				}
 				for (i = 0; i < ctx.channel_count; i++) {
 					struct digital_channel_state *ch =
 						&ctx.channels[i];
 					size_t gen_len = 0;
 					int r;
-					if (!capture_is_current(srv, ctx.epoch)) {
-						result = RTL_TCP_DIGITAL_END_EPOCH;
-						goto stream_done;
-					}
 					if (rtl_tcp_digital_channel_dsp_process(
 							ch->dsp,
 							slot_buf + off, part,

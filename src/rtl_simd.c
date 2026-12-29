@@ -88,6 +88,47 @@ static void fir_complex_scalar(const float *coeffs, const float *input_i,
 	*out_q = sum_q;
 }
 
+static void stage1_scalar(struct rtlsdr_simd_stage1_state *state,
+	const uint8_t *input, int count, const float *nco_table,
+	float *delay_i, float *delay_q, int *wp_ptr, int buf_size, int mask)
+{
+	uint32_t phase = state->phase;
+	float x_i = state->dc_x_i, x_q = state->dc_x_q;
+	float y_i = state->dc_y_i, y_q = state->dc_y_q;
+	float alpha = state->dc_alpha;
+	int wp = *wp_ptr;
+	int i;
+
+	for (i = 0; i < count; i++) {
+		float ri = (float)input[i * 2] - 127.5f;
+		float rq = (float)input[i * 2 + 1] - 127.5f;
+		uint32_t idx = phase >> 16;
+		float c = nco_table[idx];
+		float s = nco_table[(idx - RTLSDR_SIMD_NCO_SIZE / 4) &
+				    RTLSDR_SIMD_NCO_MASK];
+		float mi, mq;
+
+		phase += state->phase_inc;
+		y_i = ri - x_i + alpha * y_i;
+		y_q = rq - x_q + alpha * y_q;
+		x_i = ri;
+		x_q = rq;
+		mi = y_i * c + y_q * s;
+		mq = y_q * c - y_i * s;
+		delay_i[wp] = mi;
+		delay_i[wp + buf_size] = mi;
+		delay_q[wp] = mq;
+		delay_q[wp + buf_size] = mq;
+		wp = (wp + 1) & mask;
+	}
+	state->phase = phase;
+	state->dc_x_i = x_i;
+	state->dc_x_q = x_q;
+	state->dc_y_i = y_i;
+	state->dc_y_q = y_q;
+	*wp_ptr = wp;
+}
+
 /* ------------------------------------------------------------------ */
 /* x86 SSE2 / AVX / AVX2 kernels                                       */
 /* ------------------------------------------------------------------ */
@@ -99,6 +140,62 @@ static inline float hsum_sse(__m128 v)
 	float tmp[4];
 	_mm_storeu_ps(tmp, v);
 	return (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+}
+
+RTL_SIMD_TARGET_SSE2
+static void stage1_sse2(struct rtlsdr_simd_stage1_state *state,
+	const uint8_t *input, int count, const float *nco_table,
+	float *delay_i, float *delay_q, int *wp_ptr, int buf_size, int mask)
+{
+	__m128 xy = _mm_loadu_ps(&state->dc_x_i);
+	__m128 xprev = xy;
+	__m128 yprev = _mm_shuffle_ps(xy, xy, _MM_SHUFFLE(3, 2, 3, 2));
+	__m128 alpha = _mm_set1_ps(state->dc_alpha);
+	__m128 bias = _mm_set1_ps(127.5f);
+	__m128i zero = _mm_setzero_si128();
+	uint32_t phase = state->phase;
+	int wp = *wp_ptr;
+	int i;
+
+	for (i = 0; i < count; i++) {
+		uint16_t word = (uint16_t)input[i * 2] |
+			((uint16_t)input[i * 2 + 1] << 8);
+		__m128i v = _mm_cvtsi32_si128((int)word);
+		__m128 riq;
+		__m128 ynew, cv, sv, swapped, res, high;
+		uint32_t idx;
+		float c, s, mi, mq;
+
+		v = _mm_unpacklo_epi8(v, zero);
+		v = _mm_unpacklo_epi16(v, zero);
+		riq = _mm_sub_ps(_mm_cvtepi32_ps(v), bias);
+		ynew = _mm_add_ps(_mm_sub_ps(riq, xprev),
+				  _mm_mul_ps(alpha, yprev));
+		xprev = riq;
+		yprev = ynew;
+
+		idx = phase >> 16;
+		c = nco_table[idx];
+		s = nco_table[(idx - RTLSDR_SIMD_NCO_SIZE / 4) &
+			      RTLSDR_SIMD_NCO_MASK];
+		phase += state->phase_inc;
+		cv = _mm_set1_ps(c);
+		sv = _mm_set_ps(0.0f, 0.0f, -s, s);
+		swapped = _mm_shuffle_ps(ynew, ynew, _MM_SHUFFLE(3, 2, 0, 1));
+		res = _mm_add_ps(_mm_mul_ps(ynew, cv), _mm_mul_ps(swapped, sv));
+		mi = _mm_cvtss_f32(res);
+		high = _mm_shuffle_ps(res, res, 1);
+		mq = _mm_cvtss_f32(high);
+		delay_i[wp] = mi;
+		delay_i[wp + buf_size] = mi;
+		delay_q[wp] = mq;
+		delay_q[wp + buf_size] = mq;
+		wp = (wp + 1) & mask;
+	}
+	state->phase = phase;
+	_mm_storeu_ps(&state->dc_x_i,
+		_mm_shuffle_ps(xprev, yprev, _MM_SHUFFLE(1, 0, 1, 0)));
+	*wp_ptr = wp;
 }
 
 RTL_SIMD_TARGET_SSE2
@@ -240,6 +337,61 @@ static void fir_complex_avx(const float *coeffs, const float *input_i,
 #endif
 
 #if RTL_SIMD_COMPILE_AVX2
+RTL_SIMD_TARGET_AVX2
+static void stage1_avx2(struct rtlsdr_simd_stage1_state *state,
+	const uint8_t *input, int count, const float *nco_table,
+	float *delay_i, float *delay_q, int *wp_ptr, int buf_size, int mask)
+{
+	__m128 xy = _mm_loadu_ps(&state->dc_x_i);
+	__m128 xprev = xy;
+	__m128 yprev = _mm_shuffle_ps(xy, xy, _MM_SHUFFLE(3, 2, 3, 2));
+	__m128 alpha = _mm_set1_ps(state->dc_alpha);
+	__m128 bias = _mm_set1_ps(127.5f);
+	__m128i zero = _mm_setzero_si128();
+	uint32_t phase = state->phase;
+	int wp = *wp_ptr;
+	int i;
+
+	for (i = 0; i < count; i++) {
+		uint16_t word = (uint16_t)input[i * 2] |
+			((uint16_t)input[i * 2 + 1] << 8);
+		__m128i v = _mm_cvtsi32_si128((int)word);
+		__m128 riq;
+		__m128 ynew, cv, sv, swapped, res, high;
+		uint32_t idx;
+		float c, s, mi, mq;
+
+		v = _mm_unpacklo_epi8(v, zero);
+		v = _mm_unpacklo_epi16(v, zero);
+		riq = _mm_sub_ps(_mm_cvtepi32_ps(v), bias);
+		ynew = _mm_fmadd_ps(alpha, yprev, _mm_sub_ps(riq, xprev));
+		xprev = riq;
+		yprev = ynew;
+
+		idx = phase >> 16;
+		c = nco_table[idx];
+		s = nco_table[(idx - RTLSDR_SIMD_NCO_SIZE / 4) &
+			      RTLSDR_SIMD_NCO_MASK];
+		phase += state->phase_inc;
+		cv = _mm_set1_ps(c);
+		sv = _mm_set_ps(0.0f, 0.0f, -s, s);
+		swapped = _mm_shuffle_ps(ynew, ynew, _MM_SHUFFLE(3, 2, 0, 1));
+		res = _mm_fmadd_ps(swapped, sv, _mm_mul_ps(ynew, cv));
+		mi = _mm_cvtss_f32(res);
+		high = _mm_shuffle_ps(res, res, 1);
+		mq = _mm_cvtss_f32(high);
+		delay_i[wp] = mi;
+		delay_i[wp + buf_size] = mi;
+		delay_q[wp] = mq;
+		delay_q[wp + buf_size] = mq;
+		wp = (wp + 1) & mask;
+	}
+	state->phase = phase;
+	_mm_storeu_ps(&state->dc_x_i,
+		_mm_shuffle_ps(xprev, yprev, _MM_SHUFFLE(1, 0, 1, 0)));
+	*wp_ptr = wp;
+}
+
 RTL_SIMD_TARGET_AVX2
 static float fir_real_avx2(const float *coeffs, const float *input, int taps)
 {
@@ -550,5 +702,25 @@ rtlsdr_simd_fir_complex_fn rtlsdr_simd_fir_complex_for(int level)
 #endif
 	default:
 		return fir_complex_scalar;
+	}
+}
+
+rtlsdr_simd_stage1_fn rtlsdr_simd_stage1_for(int level)
+{
+	switch (level) {
+#if RTL_SIMD_COMPILE_SSE2
+	case RTL_SIMD_SSE2:
+		return stage1_sse2;
+#endif
+#if RTL_SIMD_COMPILE_AVX
+	case RTL_SIMD_AVX:
+		return stage1_sse2;
+#endif
+#if RTL_SIMD_COMPILE_AVX2
+	case RTL_SIMD_AVX2_FMA:
+		return stage1_avx2;
+#endif
+	default:
+		return stage1_scalar;
 	}
 }

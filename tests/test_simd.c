@@ -63,6 +63,63 @@ static void test_kernels_at_level(int level)
 	}
 }
 
+static void compare_stage1(int level)
+{
+	rtlsdr_simd_stage1_fn ref_fn =
+		rtlsdr_simd_stage1_for(RTL_SIMD_SCALAR);
+	rtlsdr_simd_stage1_fn fn = rtlsdr_simd_stage1_for(level);
+	struct rtlsdr_simd_stage1_state ref_state, state;
+	float ref_di[16], ref_dq[16], di[16], dq[16];
+	uint8_t input[1024];
+	int ref_wp = 0, wp = 0;
+	int pos = 0;
+
+	CHECK(ref_fn && fn);
+	for (int i = 0; i < (int)sizeof(input); i++)
+		input[i] = (uint8_t)(rng_float(0.0f, 256.0f));
+	memset(&ref_state, 0, sizeof(ref_state));
+	ref_state.phase = 0x12345678u;
+	ref_state.phase_inc = 0x07654321u;
+	ref_state.dc_alpha = 0.99997f;
+	ref_state.dc_x_i = 3.25f;
+	ref_state.dc_x_q = -7.5f;
+	ref_state.dc_y_i = 1.5f;
+	ref_state.dc_y_q = -2.25f;
+	state = ref_state;
+	memset(ref_di, 0, sizeof(ref_di));
+	memset(ref_dq, 0, sizeof(ref_dq));
+	memset(di, 0, sizeof(di));
+	memset(dq, 0, sizeof(dq));
+	{
+		static const int blocks[] = {1, 2, 5, 17, 33, 64, 7, 3};
+		/* Use a synthetic NCO table with real trig values. */
+		float *nco = malloc(RTLSDR_SIMD_NCO_SIZE * sizeof(float));
+		CHECK(nco);
+		for (unsigned int i = 0; i < RTLSDR_SIMD_NCO_SIZE; i++)
+			nco[i] = cosf(2.0f * (float)M_PI * (float)i /
+				      (float)RTLSDR_SIMD_NCO_SIZE);
+		for (size_t b = 0; b < sizeof(blocks) / sizeof(blocks[0]); b++) {
+			int count = blocks[b];
+			ref_fn(&ref_state, input + pos * 2, count, nco,
+			       ref_di, ref_dq, &ref_wp, 8, 7);
+			fn(&state, input + pos * 2, count, nco,
+			   di, dq, &wp, 8, 7);
+			pos += count;
+			CHECK(ref_state.phase == state.phase);
+			CHECK(ref_wp == wp);
+			CHECK(fabsf(ref_state.dc_x_i - state.dc_x_i) < 1e-3f);
+			CHECK(fabsf(ref_state.dc_x_q - state.dc_x_q) < 1e-3f);
+			CHECK(fabsf(ref_state.dc_y_i - state.dc_y_i) < 1e-3f);
+			CHECK(fabsf(ref_state.dc_y_q - state.dc_y_q) < 1e-3f);
+			for (int i = 0; i < 16; i++) {
+				CHECK(fabsf(ref_di[i] - di[i]) < 2e-3f);
+				CHECK(fabsf(ref_dq[i] - dq[i]) < 2e-3f);
+			}
+		}
+		free(nco);
+	}
+}
+
 static void test_dispatch_api(void)
 {
 	int auto_level;
@@ -84,6 +141,7 @@ static void test_dispatch_api(void)
 	     level <= RTL_SIMD_AVX2_FMA; level++) {
 		if (rtlsdr_simd_level_available(level)) {
 			test_kernels_at_level(level);
+			compare_stage1(level);
 		} else {
 			CHECK(rtlsdr_simd_force_level(level) < 0);
 		}
