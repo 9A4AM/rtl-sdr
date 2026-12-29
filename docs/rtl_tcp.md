@@ -339,7 +339,7 @@ samples per frame (the server emits 480-sample frames), status messages are at
 most 240 bytes, and the protocol-level frame bound is 512 KiB (the capture
 slot copy is bounded by `-L`, max 256 KiB).
 
-**Request (type 1), body length 4 + 16×channel_count:**
+**Request (type 1), body length 8 + 16×channel_count:**
 
 | Field | Size |
 |-------|------|

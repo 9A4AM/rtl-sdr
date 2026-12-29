@@ -338,11 +338,14 @@ static void test_framing_and_epoch_gap(const char *dir)
 	make_request(&req, 100010000, 7);
 	reqbuf = malloc(512);
 	CHECK(reqbuf);
-	CHECK(rtl_tcp_digital_encode_request(&req, reqbuf, 512) > 0);
 	fd = connect_unix(path);
-	CHECK(send(fd, reqbuf, 5, 0) == 5);
-	usleep(20000);
-	CHECK(send(fd, reqbuf + 5, 28, 0) == 28);
+	{
+		int req_len = rtl_tcp_digital_encode_request(&req, reqbuf, 512);
+		CHECK(req_len > 5);
+		CHECK(send(fd, reqbuf, 5, 0) == 5);
+		usleep(20000);
+		CHECK(send(fd, reqbuf + 5, (size_t)(req_len - 5), 0) == req_len - 5);
+	}
 	read_accepted(fd, buf, sizeof(buf), &acc);
 	CHECK(acc.capture_freq_hz == 100000000);
 	CHECK(acc.capture_sample_rate == 240000);

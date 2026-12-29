@@ -112,7 +112,7 @@ int rtl_tcp_digital_encode_request(const struct rtl_tcp_digital_request *req,
 	if (!req || !out || req->channel_count < 1 ||
 	    req->channel_count > RTL_TCP_DIGITAL_MAX_CHANNELS)
 		return -1;
-	body_len = 4u + (size_t)req->channel_count * 16u;
+	body_len = 8u + (size_t)req->channel_count * 16u;
 	total = RTL_TCP_DIGITAL_HEADER_SIZE + body_len;
 	if (total > RTL_TCP_DIGITAL_MAX_REQUEST_FRAME || total > cap)
 		return -1;
@@ -144,7 +144,7 @@ int rtl_tcp_digital_decode_request(const uint8_t *buf, size_t len,
 		return -1;
 	if (rtl_tcp_digital_decode_header(buf, len, &hdr) < 0 ||
 	    hdr.type != RTL_TCP_DIGITAL_FRAME_REQUEST || hdr.flags != 0 ||
-	    hdr.body_len < 4 || hdr.body_len > RTL_TCP_DIGITAL_REQUEST_BODY_MAX)
+	    hdr.body_len < 8 || hdr.body_len > RTL_TCP_DIGITAL_REQUEST_BODY_MAX)
 		return -1;
 	expected = RTL_TCP_DIGITAL_HEADER_SIZE + hdr.body_len;
 	if (len != expected)
@@ -156,7 +156,7 @@ int rtl_tcp_digital_decode_request(const uint8_t *buf, size_t len,
 	if (req->channel_count < 1 ||
 	    req->channel_count > RTL_TCP_DIGITAL_MAX_CHANNELS)
 		return -1;
-	if (hdr.body_len != 4u + (uint32_t)req->channel_count * 16u)
+	if (hdr.body_len != 8u + (uint32_t)req->channel_count * 16u)
 		return -1;
 	for (i = 0; i < req->channel_count; i++) {
 		const uint8_t *p = buf + 20 + i * 16;

@@ -40,12 +40,12 @@ int main(void)
 
 	make_request(&req);
 	n = rtl_tcp_digital_encode_request(&req, buf, sizeof(buf));
-	CHECK(n == (int)(12 + 4 + 2 * 16));
+	CHECK(n == (int)(12 + 8 + 2 * 16));
 	CHECK(memcmp(buf, "RTLD", 4) == 0);
 	CHECK(buf[4] == RTL_TCP_DIGITAL_VERSION);
 	CHECK(buf[5] == RTL_TCP_DIGITAL_FRAME_REQUEST);
 	CHECK(buf[6] == 0 && buf[7] == 0);
-	CHECK(buf[8] == 0 && buf[9] == 0 && buf[10] == 0 && buf[11] == 36);
+	CHECK(buf[8] == 0 && buf[9] == 0 && buf[10] == 0 && buf[11] == 40);
 	CHECK(buf[12] == 0 && buf[13] == 0); /* format BE */
 	CHECK(buf[14] == 0 && buf[15] == 2);  /* count BE */
 	{
@@ -57,7 +57,7 @@ int main(void)
 	CHECK(rtl_tcp_digital_decode_header(buf, 11, &fh) < 0);
 	CHECK(rtl_tcp_digital_header_complete(buf, 12) == 1);
 	CHECK(rtl_tcp_digital_decode_header(buf, 12, &fh) == 0);
-	CHECK(fh.body_len == 36);
+	CHECK(fh.body_len == 40);
 	CHECK(rtl_tcp_digital_decode_request(buf, (size_t)n - 1, &out) < 0);
 	CHECK(rtl_tcp_digital_decode_request(buf, (size_t)n + 1, &out) < 0);
 	CHECK(rtl_tcp_digital_decode_request(buf, (size_t)n, &out) == 0);
